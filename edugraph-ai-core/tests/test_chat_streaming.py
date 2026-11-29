@@ -135,12 +135,15 @@ async def test_chat_emits_heartbeats_during_each_pre_token_wait(stage, monkeypat
         stream = chat_explain_stream_generator("c1", "Java Servlet?", history=history)
         try:
             frames = []
-            while True:
-                frame = await asyncio.wait_for(anext(stream), 5)
-                frames.append(frame)
-                if frame == ": heartbeat\n\n":
-                    break
-            assert started.is_set()
+            # Earlier stages can emit heartbeats before the stage under test starts.
+            async with asyncio.timeout(5):
+                heartbeats = 0
+                while heartbeats < 3:
+                    frame = await anext(stream)
+                    frames.append(frame)
+                    assert not frame.startswith("event: token\n")
+                    if started.is_set() and frame == ": heartbeat\n\n":
+                        heartbeats += 1
             release.set()
             frames += [frame async for frame in stream]
             assert '"token": "Answer [1]"' in "".join(frames)
@@ -151,6 +154,7 @@ async def test_chat_emits_heartbeats_during_each_pre_token_wait(stage, monkeypat
 
 
 @pytest.fixture(autouse=True)
-def isolate_prerequisite_database_in_transport_tests(monkeypatch):
-    # Traversal has its own database/authorization tests. Keep routing and SSE unit tests offline.
+def isolate_graph_context_in_transport_tests(monkeypatch):
+    # Graph context retrieval has separate tests. Keep the SSE unit tests offline.
     monkeypatch.setattr("app.services.chat.retrieve_prerequisite_context", AsyncMock(return_value=([], [], [])))
+    monkeypatch.setattr("app.services.chat.retrieve_community_context", AsyncMock(return_value=[]))
