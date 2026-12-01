@@ -55,16 +55,11 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Download Maven with bounded retries
+      - name: Download Maven with bounded retries and mirror fallback
         working-directory: ${{ matrix.service }}
         timeout-minutes: 5
         run: |
-          for attempt in 1 2 3; do
-            if MVNW_VERBOSE=true bash mvnw -v; then exit 0; fi
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
-            echo "Maven bootstrap failed; retrying in 5 seconds ($attempt/3)." >&2
-            sleep 5
-          done
+          bash ../outputs/maven-bootstrap-command.sh
       - name: Test and package
         working-directory: ${{ matrix.service }}
         run: bash mvnw -B -ntp verify
