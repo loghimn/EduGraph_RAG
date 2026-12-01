@@ -92,7 +92,7 @@ public class DocumentController {
     }
 
     @GetMapping("/{courseId}/documents")
-    @PreAuthorize("(hasRole('INSTRUCTOR') and !@notebookService.isNotebook(#courseId)) or @notebookService.owns(#courseId)")
+    @PreAuthorize("(hasAnyRole('INSTRUCTOR', 'STUDENT') and !@notebookService.isNotebook(#courseId)) or @notebookService.owns(#courseId)")
     public ResponseEntity<ApiResponse<PageResponse<DocumentResponse>>> getDocuments(
             @PathVariable Long courseId,
 
