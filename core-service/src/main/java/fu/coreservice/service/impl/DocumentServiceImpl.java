@@ -13,6 +13,7 @@ import fu.coreservice.entity.*;
 import fu.coreservice.exception.AppException;
 import fu.coreservice.exception.ErrorCode;
 import fu.coreservice.repository.CourseRepository;
+import fu.coreservice.repository.CourseEnrollmentRepository;
 import fu.coreservice.repository.DocumentProcessingJobRepository;
 import fu.coreservice.repository.DocumentRepository;
 import fu.coreservice.repository.UserRepository;
@@ -47,6 +48,7 @@ public class DocumentServiceImpl implements DocumentService {
     private final DocumentRepository documentRepository;
     private final DocumentProcessingJobRepository documentProcessingJobRepository;
     private final CourseRepository courseRepository;
+    private final CourseEnrollmentRepository enrollmentRepository;
     private final SupabaseStorageService supabaseStorageService;
     private final UserRepository userRepository;
     private final AiDocumentProcessingService aiDocumentProcessingService;
@@ -118,14 +120,18 @@ public class DocumentServiceImpl implements DocumentService {
         Course course = courseRepository.findById(courseId)
                 .orElseThrow(() -> new AppException(ErrorCode.COURSE_NOT_FOUND));
 
-        if (course.isNotebook()) {
-            CourseAccessPolicy.requireOwner(course, getCurrentUser());
+        User currentUser = getCurrentUser();
+        if (currentUser.getRole() == UserRole.STUDENT) {
+            CourseAccessPolicy.requireReadAccess(course, currentUser,
+                    () -> enrollmentRepository.existsByCourse_CourseIdAndUser(courseId, currentUser));
+        } else if (course.isNotebook()) {
+            CourseAccessPolicy.requireOwner(course, currentUser);
         }
 
         Pageable pageable = PageRequest.of(page, size, Sort.by(sortDirection, "uploadAt"));
 
         // Unpublished document metadata belongs to the course owner as well.
-        if (!course.getUser().getUserId().equals(getCurrentUser().getUserId())) {
+        if (!CourseAccessPolicy.isOwner(course, currentUser)) {
             if (status != null && status != UploadStatus.COMPLETED) {
                 throw new AppException(ErrorCode.DOCUMENT_NOT_FOUND);
             }

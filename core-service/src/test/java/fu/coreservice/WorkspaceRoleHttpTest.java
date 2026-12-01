@@ -8,6 +8,8 @@ import fu.coreservice.dto.knowledgegraph.GraphMutationResponse;
 import fu.coreservice.dto.knowledgegraph.GraphSnapshotResponse;
 import fu.coreservice.entity.*;
 import fu.coreservice.repository.CourseRepository;
+import fu.coreservice.repository.CourseEnrollmentRepository;
+import fu.coreservice.repository.DocumentRepository;
 import fu.coreservice.repository.UserRepository;
 import fu.coreservice.service.AiDocumentProcessingService;
 import fu.coreservice.service.SupabaseStorageService;
@@ -47,6 +49,8 @@ class WorkspaceRoleHttpTest {
     @Autowired WebApplicationContext context;
     @Autowired UserRepository users;
     @Autowired CourseRepository courses;
+    @Autowired CourseEnrollmentRepository enrollments;
+    @Autowired DocumentRepository documents;
     @Autowired PasswordEncoder encoder;
     @MockitoBean AiCoreClient ai;
     @MockitoBean SupabaseStorageService storage;
@@ -111,6 +115,39 @@ class WorkspaceRoleHttpTest {
         assertThat(send(get(base + "/masteries/me"), token, null, 200).path("data").get(0).path("status").asText()).isEqualTo("MASTERED");
         send(patch(base + "/masteries/me/concepts/A"), token, Map.of("status", "NOT_STARTED"), 200);
         send(get(base + "/masteries/me/concepts/A/history"), token, null, 200);
+    }
+
+    @Test void enrolledStudentCanListPublishedDocumentsAndCreateDocumentPath() throws Exception {
+        User teacher = user(UserRole.INSTRUCTOR);
+        User learner = user(UserRole.STUDENT);
+        Course course = courses.saveAndFlush(Course.builder().user(teacher).courseName("Document path")
+                .description("Test").domain("CS").language("vi").isPublic(true).build());
+        enrollments.saveAndFlush(CourseEnrollment.builder().course(course).user(learner).build());
+        Document published = documents.saveAndFlush(Document.builder().course(course).user(teacher)
+                .fileName("arrays.pdf").docStatus(UploadStatus.COMPLETED).build());
+        documents.saveAndFlush(Document.builder().course(course).user(teacher)
+                .fileName("draft.pdf").docStatus(UploadStatus.AWAITING_REVIEW).build());
+        String token = login(learner);
+        String list = "/api/document/course/" + course.getCourseId() + "/documents";
+        for (String query : List.of("", "?status=COMPLETED")) {
+            JsonNode content = send(get(list + query), token, null, 200).path("data").path("content");
+            assertThat(content.size()).isEqualTo(1);
+            assertThat(content.get(0).path("documentId").asLong()).isEqualTo(published.getDocumentId());
+        }
+        send(get(list + "?status=AWAITING_REVIEW"), token, null, 404);
+        send(get(list), login(user(UserRole.STUDENT)), null, 404);
+        send(get(list), null, null, 401);
+        when(ai.createLearningPathPlan(any())).thenReturn(Map.of(
+                "course_id", course.getCourseId().toString(), "graph_version", 1L, "mode", "DOCUMENT",
+                "stages", List.of(Map.of("level", 0, "steps", List.of(Map.of("concept_id", "A", "name", "Arrays", "outside_document", false)))),
+                "linear_order", List.of("A"), "warnings", List.of()));
+        JsonNode plan = send(post("/api/courses/" + course.getCourseId() + "/learning-paths"), token,
+                Map.of("documentId", published.getDocumentId(), "knownConceptIds", List.of()), 201).path("data").path("plan");
+        assertThat(plan.path("mode").asText()).isEqualTo("DOCUMENT");
+        assertThat(plan.path("documentId").asLong()).isEqualTo(published.getDocumentId());
+        verify(ai).createLearningPathPlan(argThat(request ->
+                published.getDocumentId().toString().equals(request.getDocumentId())
+                        && learner.getUserId().toString().equals(request.getUserId())));
     }
 
     @Test void instructorRetainsCourseDocumentLearnerAndGraphManagement() throws Exception {
