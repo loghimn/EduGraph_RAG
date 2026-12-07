@@ -6,6 +6,22 @@ AI stores its working files in `RAW_DATA_DIR/<documentId>/` and the review works
 `RAW_DATA_DIR/.graph-drafts/<documentId>.json` plus `<documentId>.payload`.
 Neither review file may be discarded while the document awaits approval.
 
+## Difficulty proposals for new uploads
+
+The concept filter proposes `proposed_difficulty` (1–5 or null) and a short
+`difficulty_reason` using the material's abstraction, background and reasoning demands.
+Missing or invalid ratings remain unrated; no synthetic 3/5 is stored. Proposals travel
+with the saved extraction and survive draft reconciliation without another extraction call.
+When variants merge, the highest valid evidenced proposal is retained for review.
+
+Preview exposes the proposal alongside the existing `difficulty`. Instructors may edit
+unrated concepts or select **Not rated**. Publication accepts an optional
+`concept_difficulties` map keyed by concept key (integer 1–5 or null); omitted keys
+accept the AI proposal, while explicit null declines it. Excluded concepts are not rated.
+Existing ratings cannot be overwritten through document review. Approved values and
+reviewer metadata are written in the same Neo4j transaction as the document and edges.
+Existing drafts and published documents are not automatically re-evaluated.
+
 ## Deployment
 
 - Set `RAW_DATA_DIR` to an absolute persistent path (for example `/data/raw`) and mount

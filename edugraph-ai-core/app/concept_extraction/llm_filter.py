@@ -192,11 +192,16 @@ async def process_chunk_group(group_idx: int, chunks: List[Dict[str, Any]], cand
             aliases = c.get("aliases", [])
             lang = c.get("language", "vi")
             final_lang = determine_language(canonical, aliases, lang)
+            proposed = c.get("proposed_difficulty")
+            reason = c.get("difficulty_reason")
+            valid_rating = type(proposed) is int and 1 <= proposed <= 5 and isinstance(reason, str) and bool(reason.strip())
             
             valid_concepts.append({
                 "canonical": canonical,
                 "aliases": aliases,
                 "language": final_lang,
+                "proposed_difficulty": proposed if valid_rating else None,
+                "difficulty_reason": reason.strip()[:240] if valid_rating else "",
                 "evidence_chunk_id": actual_chunk["id"],
                 "evidence_start": start,
                 "evidence_end": end,

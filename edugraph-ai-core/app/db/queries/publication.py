@@ -45,6 +45,15 @@ MATCH (c:Concept {course_key: concept.course_key})
 SET c.curated = true, c.reviewed_by = $owner_id, c.reviewed_at = timestamp()
 """
 
+DIFFICULTIES = """
+UNWIND $ratings AS rating
+MATCH (c:Concept {course_id: $course_id, key: rating.key})
+WHERE c.difficulty IS NULL AND coalesce(c.status, 'ACTIVE') = 'ACTIVE'
+SET c.difficulty = rating.difficulty, c.difficulty_reason = rating.reason,
+    c.difficulty_source = rating.source, c.difficulty_reviewed_by = $owner_id,
+    c.difficulty_reviewed_at = timestamp()
+"""
+
 # Read the actual graph after applying the reviewed selection, under the same
 # Course write lock. Rejected edges and archived concepts do not constrain paths.
 ACTIVE_EDGES = """

@@ -45,6 +45,51 @@ def ready():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edits,expected", [({}, 4), ({"class": 2}, 2), ({"class": None}, None)])
+async def test_difficulty_is_private_until_approval_and_instructor_can_edit_or_decline(workspace, monkeypatch, edits, expected):
+    draft = ready()
+    draft["payload"]["all_concepts"][0].update(proposed_difficulty=4, difficulty_reason="Requires abstract analysis")
+    draft["payload"]["all_concepts"][1].update(difficulty=2, proposed_difficulty=5)
+    draft_store.save(draft)
+    preview = review._build_preview("101", "26", "4")
+    assert preview["concepts"][0]["difficulty"] is None
+    assert preview["concepts"][0]["proposed_difficulty"] == 4
+    assert preview["concepts"][1]["difficulty"] == 2
+    save = AsyncMock()
+    monkeypatch.setattr("app.db.repo.save_ingestion_transaction", save)
+    save.assert_not_awaited()
+    await review.publish("101", "26", "4", PublishRequest(review_id="review-1", concept_difficulties=edits))
+    ratings = save.await_args.kwargs["publication"]["difficulty_updates"]
+    assert [(r["key"], r["difficulty"]) for r in ratings] == ([] if expected is None else [("class", expected)])
+    if ratings:
+        assert ratings[0]["source"] == ("INSTRUCTOR" if edits else "AI_REVIEWED")
+        if expected != 4:
+            assert ratings[0]["reason"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key,excluded,rated", [("unknown", [], False), ("class", ["class"], False), ("class", [], True)])
+async def test_review_cannot_rate_unknown_excluded_or_already_rated_concepts(workspace, monkeypatch, key, excluded, rated):
+    draft = ready()
+    if rated:
+        draft["payload"]["all_concepts"][0]["difficulty"] = 2
+    draft_store.save(draft)
+    save = AsyncMock()
+    monkeypatch.setattr("app.db.repo.save_ingestion_transaction", save)
+    with pytest.raises(HTTPException) as error:
+        await review.publish("101", "26", "4", PublishRequest(review_id="review-1", excluded_concepts=excluded, concept_difficulties={key: 4}))
+    assert error.value.status_code == 422
+    save.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value", [0, 6, True, 2.5, "3"])
+def test_review_rejects_invalid_difficulty_values(value):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        PublishRequest(review_id="review-1", concept_difficulties={"class": value})
+
+
+@pytest.mark.asyncio
 async def test_missing_payload_has_recovery_error_and_syncs_as_failed(workspace):
     ready()
     (Path(settings.RAW_DATA_DIR) / ".graph-drafts" / "101.payload").unlink()
@@ -232,8 +277,9 @@ async def test_publication_validates_actual_course_graph_before_commit(monkeypat
     manager.__aenter__ = AsyncMock(return_value=session)
     manager.__aexit__ = AsyncMock(return_value=None)
     monkeypatch.setattr(repo.neo4j_client, "driver", MagicMock(session=lambda: manager))
+    ratings = [{"key": "class", "difficulty": 4, "reason": "Abstract", "source": "AI_REVIEWED"}]
     operation = repo.save_ingestion_transaction("101", "26", [], [], [], publication={
-        "user_id": "4", "version": 7, "review_id": "r", "filename": "test", "edges": []})
+        "user_id": "4", "version": 7, "review_id": "r", "filename": "test", "edges": [], "difficulty_updates": ratings})
     if cyclic:
         with pytest.raises(HTTPException) as error:
             await operation
@@ -246,6 +292,9 @@ async def test_publication_validates_actual_course_graph_before_commit(monkeypat
     calls = [call.args[0] for call in tx.run.await_args_list]
     assert calls[0] == pq.LOCK_COURSE
     assert calls.index(pq.EDGES) < calls.index(pq.ACTIVE_EDGES)
+    rating_call = next(call for call in tx.run.await_args_list if call.args[0] == pq.DIFFICULTIES)
+    assert rating_call.kwargs == {"course_id": "26", "ratings": ratings, "owner_id": "4"}
+    assert calls.index(pq.DIFFICULTIES) < calls.index(pq.ACTIVE_EDGES)
     cleanup = next(query for query in calls if "DETACH DELETE orphan" in query)
     assert calls.index(cleanup) < calls.index(pq.ACTIVE_EDGES)
     assert (calls[-1] == pq.ACTIVE_EDGES) == cyclic
