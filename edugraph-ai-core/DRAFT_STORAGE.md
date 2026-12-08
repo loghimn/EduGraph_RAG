@@ -8,11 +8,16 @@ Neither review file may be discarded while the document awaits approval.
 
 ## Difficulty proposals for new uploads
 
-The concept filter proposes `proposed_difficulty` (1–5 or null) and a short
-`difficulty_reason` using the material's abstraction, background and reasoning demands.
-Missing or invalid ratings remain unrated; no synthetic 3/5 is stored. Proposals travel
-with the saved extraction and survive draft reconciliation without another extraction call.
-When variants merge, the highest valid evidenced proposal is retained for review.
+The concept filter proposes `proposed_difficulty` (1–5) and a short
+`difficulty_reason` using abstraction, background and reasoning demands. Sparse context
+uses an explicitly flagged AI estimate (`difficulty_estimated=true`), allowing general
+subject knowledge for grading only, never for inventing concepts or source quotations.
+Before a new draft becomes reviewable, missing/invalid proposals are repaired in bounded
+AI batches. Every visible concept without an existing rating must have a valid proposal
+and reason; persistent validation failure makes extraction retryable instead of silently
+assigning 3/5. Existing approved ratings remain unchanged.
+When variants merge, the highest valid proposal is retained. Reconciliation reuses valid
+proposals for unchanged concept identities/names and completes any newly missing ones.
 
 Preview exposes the proposal alongside the existing `difficulty`. Instructors may edit
 unrated concepts or select **Not rated**. Publication accepts an optional

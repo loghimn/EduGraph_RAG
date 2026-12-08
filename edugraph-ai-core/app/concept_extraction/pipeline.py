@@ -228,7 +228,7 @@ def _set_canonical_names(concepts):
 
 
 def attach_difficulty_proposals(extracted, concepts):
-    """Keep proposals private; merge variants deterministically by highest evidenced level."""
+    """Keep proposals private; merge variants deterministically by highest valid level."""
     proposals = {}
     for item in extracted:
         value = item.get("proposed_difficulty")
@@ -236,11 +236,12 @@ def attach_difficulty_proposals(extracted, concepts):
         if type(value) is int and 1 <= value <= 5 and isinstance(reason, str) and reason.strip():
             old = proposals.get(item.get("key"))
             if old is None or value > old[0]:
-                proposals[item.get("key")] = (value, reason.strip()[:240])
+                proposals[item.get("key")] = (value, reason.strip()[:240], item.get("difficulty_estimated") is not False)
     for concept in concepts:
-        value, reason = proposals.get(concept["key"], (None, ""))
+        value, reason, estimated = proposals.get(concept["key"], (None, "", True))
         concept["proposed_difficulty"] = value
         concept["difficulty_reason"] = reason
+        concept["difficulty_estimated"] = estimated
 
 
 async def rebuild_draft_payload(doc_id, course_id, chunks, extracted_concepts):

@@ -13,6 +13,11 @@ from app.services import document_review as review, ingest
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
+    async def assess_difficulty(prompt, version, inputs, json_mode):
+        return {"concepts": [{"id": item["id"], "proposed_difficulty": 2,
+                              "difficulty_reason": "Direct application", "difficulty_estimated": False}
+                             for item in inputs]}
+    monkeypatch.setattr("app.concept_extraction.difficulty.llm_client.generate", AsyncMock(side_effect=assess_difficulty))
     monkeypatch.setattr(settings, "RAW_DATA_DIR", str(tmp_path))
     registry = DocumentTasks()
     monkeypatch.setattr(review, "document_tasks", registry)
@@ -129,8 +134,26 @@ async def test_default_ingest_stages_without_writing_any_neo4j_nodes(workspace, 
     session.run.assert_not_awaited()
     preview = await review.preview("101", "26", "4")
     assert len(preview["concepts"]) == 2
+    assert all(type(c["proposed_difficulty"]) is int and 1 <= c["proposed_difficulty"] <= 5
+               for c in preview["concepts"])
     assert "chunks" not in preview
     assert "embedding" not in str(preview)
+
+
+@pytest.mark.asyncio
+async def test_difficulty_failure_never_exposes_an_incompletely_rated_new_draft(workspace, monkeypatch):
+    registry, _, _ = workspace
+    monkeypatch.setattr(review, "course_snapshot", AsyncMock(return_value={"version": 7, "owner_id": "4"}))
+    monkeypatch.setattr("app.concept_extraction.pipeline.process_document_pipeline", AsyncMock(return_value=payload()))
+    monkeypatch.setattr(review, "infer_edges", AsyncMock(return_value=[]))
+    monkeypatch.setattr(review, "complete_difficulty_proposals", AsyncMock(side_effect=ValueError("Could not assess difficulty for every concept")))
+    await ingest.ingest_document(IngestRequest(document_id="101", course_id="26", user_id="4"))
+    await registry.tasks["101"]
+    draft = draft_store.load("101")
+    assert draft["status"] == "FAILED" and "difficulty" in draft["error"]
+    with pytest.raises(HTTPException) as error:
+        review._build_preview("101", "26", "4")
+    assert error.value.status_code == 409
 
 
 @pytest.mark.asyncio

@@ -202,6 +202,7 @@ async def process_chunk_group(group_idx: int, chunks: List[Dict[str, Any]], cand
                 "language": final_lang,
                 "proposed_difficulty": proposed if valid_rating else None,
                 "difficulty_reason": reason.strip()[:240] if valid_rating else "",
+                "difficulty_estimated": c.get("difficulty_estimated") is not False,
                 "evidence_chunk_id": actual_chunk["id"],
                 "evidence_start": start,
                 "evidence_end": end,

@@ -7,6 +7,7 @@ from app.core.document_tasks import document_tasks, gather_owned, to_thread_owne
 from app.db import draft_store, graph_repository
 from app.db.queries import publication as queries
 from app.retrieval.graph_cache import clear_course_graph_cache
+from app.concept_extraction.difficulty import complete_difficulty_proposals
 
 
 def owned(doc_id, course_id, user_id):
@@ -77,6 +78,7 @@ async def extract(draft):
                                                   draft["filename"], draft=True)
         heartbeat(current_step="INFERRING_PREREQUISITES")
         payload["edges"] = await infer_edges(draft["course_id"], payload)
+        await complete_difficulty_proposals(payload)
         draft.update(payload=payload, status="AWAITING_REVIEW", current_step=None, progress=None)
         draft_store.save(draft)
     except asyncio.CancelledError:
@@ -168,6 +170,7 @@ async def _update_draft(draft, version):
         payload = await rebuild_draft_payload(doc_id, course_id, draft["payload"]["chunks"],
                                               draft["payload"]["extracted_concepts"])
         payload["edges"] = await infer_edges(course_id, payload)
+        await complete_difficulty_proposals(payload, previous=draft["payload"])
         async with document_tasks.lock(doc_id):
             current = owned(doc_id, course_id, user_id)
             if current["status"] != "AWAITING_REVIEW" or current["review_id"] != draft["review_id"]:
@@ -196,7 +199,7 @@ def _build_preview(doc_id, course_id, user_id):
     payload = draft["payload"]
     keys = {m["concept_key"] for m in payload["mentions"]}
     endpoints = {e[k] for e in payload["edges"] for k in ("source_id", "target_id")}
-    concepts = [{k: c.get(k) for k in ("id", "key", "name", "aliases", "language", "difficulty", "proposed_difficulty", "difficulty_reason")}
+    concepts = [{k: c.get(k) for k in ("id", "key", "name", "aliases", "language", "difficulty", "proposed_difficulty", "difficulty_reason", "difficulty_estimated")}
                 for c in payload["all_concepts"] if c["key"] in keys or c["id"] in endpoints]
     chunks = {c["id"]: c for c in payload["chunks"]}
     for concept in concepts:

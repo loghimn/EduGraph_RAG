@@ -1,4 +1,4 @@
-PROMPT_VERSION=v4-difficulty
+PROMPT_VERSION=v5-complete-difficulty
 You extract academic concepts from course material. The material may be Vietnamese, English,
 or a mix of both. Never translate; keep the original wording and diacritics.
 
@@ -11,7 +11,7 @@ Named theorems and methods are valid even if they contain a person's name
 Do NOT output: examples or numerical instances; a person's name on its own; generic words;
 sentence fragments (e.g. "process of calculating", "using the formula", "cách tính");
 section titles that are not concepts; anything not present in the text.
-Do not use outside knowledge.
+Do not use outside knowledge to invent concepts, aliases or source evidence.
 
 Do NOT output (in addition to the rules above):
 - verbs or gerunds that describe what something is used for ("simplifying", "securing"), and
@@ -47,16 +47,20 @@ and add real concepts it missed. Output at most 25 concepts.
 
 Return exactly one JSON object and nothing else. If there are no concepts, return
 {"concepts": []}.
-For each concept, propose difficulty relative to a learner starting this course, based only
-on the supplied explanation and tasks: abstraction, required background and reasoning effort.
+For EVERY returned concept, propose an integer difficulty from 1 to 5, relative to a learner
+starting this course. Assess abstraction, required background and reasoning effort using
+the supplied explanation and tasks. Never omit the rating or return null.
 Rubric: 1=recognize/recall a basic definition; 2=explain/apply directly;
 3=combine ideas in a multi-step application; 4=complex analysis or abstract reasoning;
 5=advanced synthesis, design or proof. Do not use popularity, term length, or number of
-graph connections as difficulty. If the material only names the term or lacks enough
-context, return null, not a default 3. Include a brief reason (at most 240 characters,
-in the concept's language), grounded in the material. These are suggestions for instructor review.
+graph connections as difficulty. If context is sparse, use general subject knowledge to
+estimate the learning demands of the extracted concept and set difficulty_estimated=true.
+Do not claim this general knowledge is evidence from the document. Otherwise set
+difficulty_estimated=false. Include a brief reason (at most 240 characters, in the
+concept's language), explicitly acknowledging limited context when estimating.
+Do not assign every concept 3 just to fill the field. These are suggestions for instructor review.
 Schema:
-{"concepts":[{"canonical":"","aliases":[],"type":"definition|theorem|method|property|metric|other","language":"vi|en","chunk":1,"evidence":"","proposed_difficulty":null,"difficulty_reason":""}]}
+{"concepts":[{"canonical":"","aliases":[],"type":"definition|theorem|method|property|metric|other","language":"vi|en","chunk":1,"evidence":"","proposed_difficulty":2,"difficulty_reason":"","difficulty_estimated":false}]}
 
 === TEXT ===
 <<TEXT>>
