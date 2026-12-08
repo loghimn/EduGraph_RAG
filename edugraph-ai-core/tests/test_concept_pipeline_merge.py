@@ -5,11 +5,45 @@ import pytest
 from app.concept_extraction.pipeline import process_document_pipeline
 
 
+def test_merged_proposals_use_highest_evidenced_level_without_replacing_existing_rating():
+    from app.concept_extraction.pipeline import attach_difficulty_proposals
+    concepts = [{"key": "array", "difficulty": 2}, {"key": "list"}]
+    attach_difficulty_proposals([
+        {"key": "array", "proposed_difficulty": 2, "difficulty_reason": "Direct application"},
+        {"key": "array", "proposed_difficulty": 4, "difficulty_reason": "Complex analysis"},
+        {"key": "list", "proposed_difficulty": True, "difficulty_reason": "Invalid"},
+    ], concepts)
+    assert concepts[0]["difficulty"] == 2
+    assert concepts[0]["proposed_difficulty"] == 4
+    assert concepts[0]["difficulty_reason"] == "Complex analysis"
+    assert concepts[1]["proposed_difficulty"] is None
+
+
+@pytest.mark.asyncio
+async def test_rebuilding_draft_keeps_proposal_when_concept_merges_into_current_graph(monkeypatch):
+    from app.concept_extraction import pipeline
+    extracted = [{"canonical": "array", "language": "en", "aliases": [],
+                  "proposed_difficulty": 3, "difficulty_reason": "Multi-step application"}]
+    existing = {"id": "existing-array", "key": "array", "name": "array", "language": "en",
+                "aliases": [], "difficulty": 2, "has_reviewed_edge": True}
+    monkeypatch.setattr(pipeline, "get_course_concepts", AsyncMock(return_value=[existing]))
+    monkeypatch.setattr(pipeline, "_collect_mentions", AsyncMock(return_value=[]))
+    result = await pipeline.rebuild_draft_payload("doc", "course", [], extracted)
+    assert result["concepts"] == []
+    concept = result["all_concepts"][0]
+    assert concept["id"] == "existing-array" and concept["difficulty"] == 2
+    assert concept["proposed_difficulty"] == 3
+    assert result["extracted_concepts"] == extracted
+    assert "key" not in extracted[0]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("draft", [False, True])
 @pytest.mark.parametrize("existing", [False, True])
 async def test_pipeline_embeds_new_concepts_before_cosine_merge(draft, existing):
     new_concept = {
+        "proposed_difficulty": 4,
+        "difficulty_reason": "Requires abstract reasoning",
         "canonical": "đạo hàm",
         "language": "vi",
         "aliases": [],
@@ -67,6 +101,8 @@ async def test_pipeline_embeds_new_concepts_before_cosine_merge(draft, existing)
         save.assert_not_awaited()
         assert result["extracted_concepts"][0]["canonical"] == "đạo hàm"
         assert result["extracted_concepts"][0]["embedding"] == [1.0, 0.0]
+        assert result["extracted_concepts"][0]["proposed_difficulty"] == 4
+        assert result["all_concepts"][0]["proposed_difficulty"] == 4
         assert "key" not in result["extracted_concepts"][0]
         assert "id" not in result["extracted_concepts"][0]
         assert all("MATCH" in call.args[0] and "SET " not in call.args[0] for call in session.run.await_args_list)

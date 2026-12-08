@@ -7,6 +7,7 @@ from app.core.document_tasks import document_tasks, gather_owned, to_thread_owne
 from app.db import draft_store, graph_repository
 from app.db.queries import publication as queries
 from app.retrieval.graph_cache import clear_course_graph_cache
+from app.concept_extraction.difficulty import complete_difficulty_proposals
 
 
 def owned(doc_id, course_id, user_id):
@@ -77,6 +78,7 @@ async def extract(draft):
                                                   draft["filename"], draft=True)
         heartbeat(current_step="INFERRING_PREREQUISITES")
         payload["edges"] = await infer_edges(draft["course_id"], payload)
+        await complete_difficulty_proposals(payload)
         draft.update(payload=payload, status="AWAITING_REVIEW", current_step=None, progress=None)
         draft_store.save(draft)
     except asyncio.CancelledError:
@@ -168,6 +170,7 @@ async def _update_draft(draft, version):
         payload = await rebuild_draft_payload(doc_id, course_id, draft["payload"]["chunks"],
                                               draft["payload"]["extracted_concepts"])
         payload["edges"] = await infer_edges(course_id, payload)
+        await complete_difficulty_proposals(payload, previous=draft["payload"])
         async with document_tasks.lock(doc_id):
             current = owned(doc_id, course_id, user_id)
             if current["status"] != "AWAITING_REVIEW" or current["review_id"] != draft["review_id"]:
@@ -196,7 +199,9 @@ def _build_preview(doc_id, course_id, user_id):
     payload = draft["payload"]
     keys = {m["concept_key"] for m in payload["mentions"]}
     endpoints = {e[k] for e in payload["edges"] for k in ("source_id", "target_id")}
-    concepts = [{k: c.get(k) for k in ("id", "key", "name", "aliases", "language")}
+    concepts = [{**{k: c.get(k) for k in ("id", "key", "name", "aliases", "language", "difficulty", "proposed_difficulty", "difficulty_reason", "difficulty_estimated")},
+                 "status": c.get("status", "ACTIVE"),
+                 "difficulty_editable": c.get("status", "ACTIVE") == "ACTIVE" and c.get("difficulty") is None}
                 for c in payload["all_concepts"] if c["key"] in keys or c["id"] in endpoints]
     chunks = {c["id"]: c for c in payload["chunks"]}
     for concept in concepts:
@@ -232,6 +237,22 @@ async def publish(doc_id, course_id, user_id, request):
             edge_ids = {e["id"] for e in payload["edges"]}
             if not excluded <= known or not set(request.excluded_edges) <= edge_ids:
                 raise HTTPException(422, "Unknown concept or relationship in review")
+            # Only concepts shown in this draft can receive a reviewed rating.
+            endpoints = {e[k] for e in payload["edges"] for k in ("source_id", "target_id")}
+            visible_keys = {m["concept_key"] for m in payload["mentions"]} | {
+                c["key"] for c in payload["all_concepts"] if c["id"] in endpoints}
+            editable = {c["key"]: c for c in payload["all_concepts"]
+                        if c["key"] in visible_keys - excluded and c.get("difficulty") is None
+                        and c.get("status", "ACTIVE") == "ACTIVE"}
+            if not set(request.concept_difficulties) <= editable.keys():
+                raise HTTPException(422, "Difficulty can only be reviewed for included, unrated concepts in this draft")
+            difficulty_updates = []
+            for key, concept in editable.items():
+                value = request.concept_difficulties.get(key, concept.get("proposed_difficulty"))
+                if type(value) is int and 1 <= value <= 5:
+                    difficulty_updates.append({"key": key, "difficulty": value,
+                        "reason": concept.get("difficulty_reason", "") if value == concept.get("proposed_difficulty") else "",
+                        "source": "INSTRUCTOR" if key in request.concept_difficulties else "AI_REVIEWED"})
             removed_ids = {c["id"] for c in payload["all_concepts"] if c["key"] in excluded}
             mentions = [m for m in payload["mentions"] if m["concept_key"] not in excluded]
             concepts = [c for c in payload["concepts"] if c["key"] not in excluded]
@@ -241,7 +262,7 @@ async def publish(doc_id, course_id, user_id, request):
             draft_store.save(draft)
             await save_ingestion_transaction(doc_id, course_id, payload["chunks"], concepts, mentions,
                        publication={**{k: draft[k] for k in ("review_id", "version", "filename", "user_id")},
-                                    "edges": edges})
+                                    "edges": edges, "difficulty_updates": difficulty_updates})
         clear_course_graph_cache(course_id)
         draft.update(status="DONE", payload=None, current_step=None, progress=None)
         draft_store.save(draft)

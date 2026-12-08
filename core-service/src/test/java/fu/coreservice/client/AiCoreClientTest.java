@@ -33,6 +33,24 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 
 class AiCoreClientTest {
 
+    @Test
+    void publishesReviewedDifficultyIncludingExplicitUnratedValue() throws Exception {
+        var mapper = new ObjectMapper();
+        var request = mapper.readValue("""
+                {"review_id":"review-1","excluded_concepts":[],"excluded_edges":[],
+                 "concept_difficulties":{"array":2,"tree":null}}
+                """, fu.coreservice.dto.document.DocumentPublishRequest.class);
+        server.expect(once(), requestTo("http://localhost:8082/documents/101/publish?course_id=26&user_id=4"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(content().json("""
+                    {"review_id":"review-1","excluded_concepts":[],"excluded_edges":[],
+                     "concept_difficulties":{"array":2,"tree":null}}
+                    """))
+                .andRespond(withSuccess());
+        client.publishDocument(101L, 26L, 4L, request);
+        server.verify();
+    }
+
     private MockRestServiceServer server;
     private AiCoreClient client;
 

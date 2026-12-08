@@ -227,6 +227,23 @@ def _set_canonical_names(concepts):
             concept["name"] = concept["canonical"]
 
 
+def attach_difficulty_proposals(extracted, concepts):
+    """Keep proposals private; merge variants deterministically by highest valid level."""
+    proposals = {}
+    for item in extracted:
+        value = item.get("proposed_difficulty")
+        reason = item.get("difficulty_reason", "")
+        if type(value) is int and 1 <= value <= 5 and isinstance(reason, str) and reason.strip():
+            old = proposals.get(item.get("key"))
+            if old is None or value > old[0]:
+                proposals[item.get("key")] = (value, reason.strip()[:240], item.get("difficulty_estimated") is not False)
+    for concept in concepts:
+        value, reason, estimated = proposals.get(concept["key"], (None, "", True))
+        concept["proposed_difficulty"] = value
+        concept["difficulty_reason"] = reason
+        concept["difficulty_estimated"] = estimated
+
+
 async def rebuild_draft_payload(doc_id, course_id, chunks, extracted_concepts):
     """Reconcile saved extraction with the current graph without extracting/embedding again."""
     from app.concept_extraction.merger import merge_concepts
@@ -237,6 +254,7 @@ async def rebuild_draft_payload(doc_id, course_id, chunks, extracted_concepts):
         concept["order"] = 100000 + concept.get("first_chunk_index", 0)
     mentions = await _collect_mentions(doc_id, chunks, new_concepts, db_concepts, merged_new)
     _set_canonical_names(merged_new)
+    attach_difficulty_proposals(new_concepts, db_concepts + merged_new)
     return {"chunks": chunks, "extracted_concepts": deepcopy(extracted_concepts),
             "concepts": merged_new, "mentions": mentions, "all_concepts": db_concepts + merged_new}
 
@@ -329,6 +347,7 @@ async def process_document_pipeline(doc_id: str, course_id: str, filename: str, 
         t_save = time.perf_counter()
         _set_canonical_names(merged_new)
         if draft:
+            attach_difficulty_proposals(new_concepts, db_concepts + merged_new)
             return {"chunks": chunks, "concepts": merged_new, "mentions": mentions,
                     "all_concepts": db_concepts + merged_new, "extracted_concepts": extracted_concepts}
         record = await save_ingestion_transaction(

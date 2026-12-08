@@ -6,6 +6,30 @@ AI stores its working files in `RAW_DATA_DIR/<documentId>/` and the review works
 `RAW_DATA_DIR/.graph-drafts/<documentId>.json` plus `<documentId>.payload`.
 Neither review file may be discarded while the document awaits approval.
 
+## Difficulty proposals for new uploads
+
+The concept filter proposes `proposed_difficulty` (1–5) and a short
+`difficulty_reason` using abstraction, background and reasoning demands. Sparse context
+uses an explicitly flagged AI estimate (`difficulty_estimated=true`), allowing general
+subject knowledge for grading only, never for inventing concepts or source quotations.
+Before a new draft becomes reviewable, missing/invalid proposals are repaired in bounded
+AI batches. Every visible concept without an existing rating must have a valid proposal
+and reason; persistent validation failure makes extraction retryable instead of silently
+assigning 3/5. Existing approved ratings remain unchanged.
+Incomplete or invalid assessment responses are evicted from both model caches after
+validation, so a processing retry can call the provider again. Complete valid cached
+assessments remain reusable, including a valid fallback result alongside a rejected primary.
+When variants merge, the highest valid proposal is retained. Reconciliation reuses valid
+proposals for unchanged concept identities/names and completes any newly missing ones.
+
+Preview exposes the proposal alongside the existing `difficulty`. Instructors may edit
+unrated concepts or select **Not rated**. Publication accepts an optional
+`concept_difficulties` map keyed by concept key (integer 1–5 or null); omitted keys
+accept the AI proposal, while explicit null declines it. Excluded concepts are not rated.
+Existing ratings cannot be overwritten through document review. Approved values and
+reviewer metadata are written in the same Neo4j transaction as the document and edges.
+Existing drafts and published documents are not automatically re-evaluated.
+
 ## Deployment
 
 - Set `RAW_DATA_DIR` to an absolute persistent path (for example `/data/raw`) and mount

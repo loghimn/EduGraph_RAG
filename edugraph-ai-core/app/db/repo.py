@@ -32,6 +32,7 @@ async def get_course_concepts(course_id: str) -> List[Dict[str, Any]]:
         c.name AS name,
         c.aliases AS aliases,
         c.language AS language,
+        c.difficulty AS difficulty,
         c.embedding AS embedding,
         coalesce(c.status, 'ACTIVE') AS status,
         (coalesce(c.status, 'ACTIVE') = 'ARCHIVED' OR coalesce(c.curated, false) OR c.origin = 'MANUAL' OR size([s IN statuses WHERE s IN ['CONFIRMED', 'MANUAL', 'REJECTED']]) > 0) AS has_reviewed_edge
@@ -286,6 +287,8 @@ async def save_ingestion_transaction(
         if publication is not None:
             from app.db.queries import publication as pq
             await tx.run(pq.CONCEPTS, concepts=param_concepts, owner_id=publication["user_id"])
+            await tx.run(pq.DIFFICULTIES, course_id=course_id,
+                         ratings=publication.get("difficulty_updates", []), owner_id=publication["user_id"])
             await tx.run(pq.EDGES, course_id=course_id, edges=publication["edges"],
                          owner_id=publication["user_id"])
 

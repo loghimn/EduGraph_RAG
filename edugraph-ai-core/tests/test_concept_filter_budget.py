@@ -10,6 +10,22 @@ class MemoryCache(dict):
         self[key] = value
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,reason,expected", [(4, "Combines multiple ideas", 4), (None, "", None),
+    (True, "Invalid boolean", None), (6, "Out of range", None), ("2", "String", None), (2, "", None)])
+async def test_filter_preserves_only_valid_evidenced_difficulty(monkeypatch, value, reason, expected):
+    monkeypatch.setattr(filtering, "cache", MemoryCache())
+    monkeypatch.setattr(filtering, "estimate_request_tokens", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(filtering.token_limiter, "tpm_limit", 10000)
+    monkeypatch.setattr(filtering.llm_client, "generate", AsyncMock(return_value={"concepts": [{
+        "canonical": "array", "aliases": [], "language": "en", "chunk": 1,
+        "evidence": "array of objects", "proposed_difficulty": value, "difficulty_reason": reason}]}))
+    concepts, _ = await filtering.process_chunk_group(0, [chunk(0, "array of objects")], [[]])
+    assert len(concepts) == 1
+    assert concepts[0]["proposed_difficulty"] == expected
+    assert concepts[0]["difficulty_reason"] == (reason if expected else "")
+
+
 @pytest.fixture
 def bounded_filter(monkeypatch):
     monkeypatch.setattr(filtering, "PROMPT_TEMPLATE", "<<TEXT>>\n<<CANDIDATES>>")
