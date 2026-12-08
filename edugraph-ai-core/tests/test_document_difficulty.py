@@ -1,4 +1,7 @@
+import asyncio
+import json
 from unittest.mock import AsyncMock
+import diskcache
 import pytest
 from app.concept_extraction import difficulty as service
 
@@ -15,7 +18,9 @@ def payload():
 
 
 @pytest.fixture
-def provider(monkeypatch):
+def provider(monkeypatch, tmp_path):
+    isolated_cache = diskcache.Cache(str(tmp_path / "difficulty-cache"))
+    monkeypatch.setattr(service, "cache", isolated_cache)
     monkeypatch.setattr(service.token_limiter, "tpm_limit", 100000)
     async def propose(prompt, version, inputs, json_mode):
         return {"concepts": [{"id": c["id"], "proposed_difficulty": 2,
@@ -23,7 +28,105 @@ def provider(monkeypatch):
                              for c in inputs]}
     mock = AsyncMock(side_effect=propose)
     monkeypatch.setattr(service.llm_client, "generate", mock)
-    return mock
+    yield mock
+    isolated_cache.close()
+
+
+@pytest.fixture
+def cached_client(monkeypatch, tmp_path):
+    from app.core import llm
+    isolated_cache = diskcache.Cache(str(tmp_path / "llm-cache"))
+    monkeypatch.setattr(llm, "cache", isolated_cache)
+    monkeypatch.setattr(service, "cache", isolated_cache)
+    monkeypatch.setattr(service.settings, "MODEL_MAIN", "difficulty-test-primary")
+    monkeypatch.setattr(service.settings, "MODEL_FALLBACK", "difficulty-test-fallback")
+    monkeypatch.setattr(service.token_limiter, "tpm_limit", 100000)
+    client = llm.LLMClient.__new__(llm.LLMClient)
+    client.semaphore = asyncio.Semaphore(1)
+    client.openai_client = object()
+    client.gemini_clients = []
+    client._call_provider = AsyncMock()
+    monkeypatch.setattr(service, "llm_client", client)
+    yield client._call_provider, isolated_cache
+    isolated_cache.close()
+
+
+@pytest.mark.asyncio
+async def test_processing_retry_calls_provider_again_after_two_incomplete_cached_responses(cached_client):
+    provider, stored = cached_client
+    async def respond(client, model, prompt, json_mode):
+        inputs = json.loads(prompt.split("\nINPUT:\n", 1)[1])
+        concepts = [] if provider.await_count <= 2 else [
+            {"id": item["id"], "proposed_difficulty": 2, "difficulty_reason": "Direct application"}
+            for item in inputs]
+        return json.dumps({"concepts": concepts}), model
+    provider.side_effect = respond
+    with pytest.raises(ValueError, match="every concept"):
+        await service.complete_difficulty_proposals(payload())
+    assert provider.await_count == 2
+    assert len(stored) == 0
+    fresh = payload()
+    await service.complete_difficulty_proposals(fresh)
+    assert provider.await_count == 3
+    assert fresh["all_concepts"][0]["proposed_difficulty"] == 2
+    # Successful assessment is still reused on a later run with identical inputs.
+    await service.complete_difficulty_proposals(payload())
+    assert provider.await_count == 3 and len(stored) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_model", ["MODEL_MAIN", "MODEL_FALLBACK"])
+@pytest.mark.parametrize("rejected", [{"concepts": []}, {"result": []},
+    {"concepts": [{"id": "a", "proposed_difficulty": True, "difficulty_reason": "Invalid"}]}])
+async def test_rejected_cached_assessments_are_evicted_for_either_provider(cached_client, cached_model, rejected):
+    provider, stored = cached_client
+    data = [{"id": "a", "name": "Array", "language": "en", "context": []}]
+    version = "document-difficulty-v1-attempt-0"
+    key = service.generate_cache_key(getattr(service.settings, cached_model), version, data)
+    stored.set(key, rejected)
+    await service.request_ratings(data, 0)
+    assert key not in stored
+    provider.assert_not_awaited()
+    provider.return_value = (json.dumps({"concepts": [{"id": "a", "proposed_difficulty": 2,
+                                                       "difficulty_reason": "Direct application"}]}), service.settings.MODEL_MAIN)
+    result = await service.request_ratings(data, 0)
+    assert result[0]["proposed_difficulty"] == 2
+    provider.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_complete_batches_remain_cached_when_another_batch_is_incomplete(cached_client):
+    provider, _ = cached_client
+    data = [{"id": "a", "name": "Array", "language": "en", "context": []},
+            {"id": "c", "name": "Class", "language": "en", "context": []}]
+    async def respond(client, model, prompt, json_mode):
+        inputs = json.loads(prompt.split("\nINPUT:\n", 1)[1])
+        # The mixed batch is incomplete; the singleton repair is complete.
+        return json.dumps({"concepts": [{"id": inputs[0]["id"], "proposed_difficulty": 2,
+                                         "difficulty_reason": "Direct application"}]}), model
+    provider.side_effect = respond
+    await service.request_ratings(data, 0)
+    await service.request_ratings(data[1:], 1)
+    assert provider.await_count == 2
+    await service.request_ratings(data, 0)
+    await service.request_ratings(data[1:], 1)
+    assert provider.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_rejecting_primary_cache_preserves_a_complete_fallback_result(cached_client):
+    provider, stored = cached_client
+    data = [{"id": "a", "name": "Array", "language": "en", "context": []}]
+    version = "document-difficulty-v1-attempt-0"
+    primary_key = service.generate_cache_key(service.settings.MODEL_MAIN, version, data)
+    fallback_key = service.generate_cache_key(service.settings.MODEL_FALLBACK, version, data)
+    valid = {"concepts": [{"id": "a", "proposed_difficulty": 2, "difficulty_reason": "Direct application"}]}
+    stored.set(primary_key, {"concepts": []})
+    stored.set(fallback_key, valid)
+    await service.request_ratings(data, 0)
+    assert primary_key not in stored and stored[fallback_key] == valid
+    assert await service.request_ratings(data, 0) == valid["concepts"]
+    provider.assert_not_awaited()
 
 
 @pytest.mark.asyncio

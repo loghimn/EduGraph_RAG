@@ -1,10 +1,19 @@
+from pathlib import Path
+
 import pytest
 from app.concept_extraction.llm_filter import verify_and_map_evidence, PROMPT_TEMPLATE, PROMPT_VERSION
 
 def test_prompt_loading():
     # Kiá»m tra dÃ²ng PROMPT_VERSION khÃ´ng bá» gá»­i cho LLM
     assert "PROMPT_VERSION" not in PROMPT_TEMPLATE
-    assert PROMPT_VERSION == "v3"
+    prompt_file = Path(__file__).resolve().parents[1] / "prompts" / "concept_filter.txt"
+    source_lines = prompt_file.read_text(encoding="utf-8").split('\n')
+    version_lines = [line for line in source_lines if line.startswith("PROMPT_VERSION=")]
+    assert len(version_lines) == 1
+    expected_version = version_lines[0].split("=", 1)[1].strip()
+    assert expected_version
+    assert PROMPT_VERSION == expected_version
+    assert PROMPT_TEMPLATE == '\n'.join(line for line in source_lines if not line.startswith("PROMPT_VERSION="))
     
     # Kiá»m tra khÃ´ng lá»i khi náº¡p {}
     # Thay tháº¿ <<TEXT>> vÃ  <<CANDIDATES>> báº±ng str.replace khÃ´ng gÃ¢y lá»i KeyError nhÆ° str.format

@@ -49,6 +49,45 @@ def ready():
     return draft
 
 
+@pytest.mark.parametrize("status,difficulty,editable", [(None, None, True), ("ACTIVE", None, True),
+    ("ACTIVE", 2, False), ("ARCHIVED", None, False), ("ARCHIVED", 2, False)])
+def test_preview_exposes_concept_status_and_difficulty_eligibility(workspace, status, difficulty, editable):
+    draft = ready()
+    concept = draft["payload"]["all_concepts"][0]
+    concept["difficulty"] = difficulty
+    if status is not None:
+        concept["status"] = status
+    draft_store.save(draft)
+    concept = review._build_preview("101", "26", "4")["concepts"][0]
+    assert concept["status"] == (status or "ACTIVE")
+    assert concept["difficulty_editable"] is editable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [2, None])
+async def test_archived_difficulty_choices_are_still_rejected_at_publication(workspace, monkeypatch, value):
+    draft = ready()
+    draft["payload"]["all_concepts"][0].update(status="ARCHIVED", proposed_difficulty=3)
+    draft_store.save(draft)
+    save = AsyncMock()
+    monkeypatch.setattr("app.db.repo.save_ingestion_transaction", save)
+    with pytest.raises(HTTPException) as error:
+        await review.publish("101", "26", "4", PublishRequest(review_id="review-1", concept_difficulties={"class": value}))
+    assert error.value.status_code == 422
+    save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_publication_without_archived_difficulty_edits_skips_its_proposal(workspace, monkeypatch):
+    draft = ready()
+    draft["payload"]["all_concepts"][0].update(status="ARCHIVED", proposed_difficulty=3)
+    draft_store.save(draft)
+    save = AsyncMock()
+    monkeypatch.setattr("app.db.repo.save_ingestion_transaction", save)
+    await review.publish("101", "26", "4", PublishRequest(review_id="review-1"))
+    assert save.await_args.kwargs["publication"]["difficulty_updates"] == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edits,expected", [({}, 4), ({"class": 2}, 2), ({"class": None}, None)])
 async def test_difficulty_is_private_until_approval_and_instructor_can_edit_or_decline(workspace, monkeypatch, edits, expected):

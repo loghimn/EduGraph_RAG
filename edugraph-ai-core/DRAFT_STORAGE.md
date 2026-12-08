@@ -16,6 +16,9 @@ Before a new draft becomes reviewable, missing/invalid proposals are repaired in
 AI batches. Every visible concept without an existing rating must have a valid proposal
 and reason; persistent validation failure makes extraction retryable instead of silently
 assigning 3/5. Existing approved ratings remain unchanged.
+Incomplete or invalid assessment responses are evicted from both model caches after
+validation, so a processing retry can call the provider again. Complete valid cached
+assessments remain reusable, including a valid fallback result alongside a rejected primary.
 When variants merge, the highest valid proposal is retained. Reconciliation reuses valid
 proposals for unchanged concept identities/names and completes any newly missing ones.
 

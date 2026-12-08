@@ -199,7 +199,9 @@ def _build_preview(doc_id, course_id, user_id):
     payload = draft["payload"]
     keys = {m["concept_key"] for m in payload["mentions"]}
     endpoints = {e[k] for e in payload["edges"] for k in ("source_id", "target_id")}
-    concepts = [{k: c.get(k) for k in ("id", "key", "name", "aliases", "language", "difficulty", "proposed_difficulty", "difficulty_reason", "difficulty_estimated")}
+    concepts = [{**{k: c.get(k) for k in ("id", "key", "name", "aliases", "language", "difficulty", "proposed_difficulty", "difficulty_reason", "difficulty_estimated")},
+                 "status": c.get("status", "ACTIVE"),
+                 "difficulty_editable": c.get("status", "ACTIVE") == "ACTIVE" and c.get("difficulty") is None}
                 for c in payload["all_concepts"] if c["key"] in keys or c["id"] in endpoints]
     chunks = {c["id"]: c for c in payload["chunks"]}
     for concept in concepts:
