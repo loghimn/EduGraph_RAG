@@ -18,9 +18,9 @@ public interface LearningHistoryRepository extends Repository<Course, Long> {
 
     @Query("""
         select c.courseId as courseId, c.courseName as courseName, c.isPublic as isPublic,
-               case when e.enrollmentId is not null then true else false end as canStudy
+               case when c.user = :learner or e.enrollmentId is not null then true else false end as canStudy
         from Course c left join CourseEnrollment e on e.course = c and e.user = :learner
-        where c.notebook = false and (e.enrollmentId is not null
+        where c.notebook = false and (c.user = :learner or e.enrollmentId is not null
             or exists (select 1 from LearningPathPlan p where p.course = c and p.learner = :learner)
             or exists (select 1 from LearnerMastery m where m.course = c and m.learner = :learner))
         order by canStudy desc, c.courseName, c.courseId

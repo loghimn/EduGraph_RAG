@@ -19,6 +19,7 @@ import org.hibernate.cfg.Configuration;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.data.jpa.repository.support.JpaRepositoryFactory;
 import org.springframework.orm.jpa.JpaTransactionManager;
@@ -159,6 +160,30 @@ class LearningPathServiceTest {
         assertEquals(ErrorCode.LEARNING_PATH_NOT_FOUND, assertThrows(AppException.class,
                 () -> service.get(id)).getErrorCode());
         assertEquals(0, service.list(courseId, null, 0, 20).getTotalElements());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void currentOwnerCanStudyWithoutEnrollmentRegardlessOfHistory(boolean hasHistory) {
+        tx.executeWithoutResult(status -> users.findByEmail("owner@test.local").orElseThrow()
+                .setRole(UserRole.STUDENT));
+        login("owner@test.local");
+        var plan = hasHistory ? createSavedPlan() : null;
+
+        var courses = service.listCourses();
+        assertEquals(1, courses.size());
+        assertEquals(courseId, courses.getFirst().courseId());
+        assertTrue(courses.getFirst().canStudy());
+
+        if (plan != null) {
+            service.updateStep(plan.plan().planId(), plan.steps().getFirst().stepId(), update(PathStepStatus.IN_PROGRESS));
+        }
+        tx.executeWithoutResult(status -> {
+            var em = SharedEntityManagerCreator.createSharedEntityManager(factory);
+            em.find(Course.class, courseId).setUser(em.find(User.class, learnerId));
+        });
+        if (hasHistory) assertFalse(service.listCourses().getFirst().canStudy());
+        else assertTrue(service.listCourses().isEmpty());
     }
 
     @Test
