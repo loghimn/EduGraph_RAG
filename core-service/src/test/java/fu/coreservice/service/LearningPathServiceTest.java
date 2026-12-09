@@ -70,16 +70,17 @@ class LearningPathServiceTest {
         users = repositories.getRepository(UserRepository.class);
         enrollments = repositories.getRepository(CourseEnrollmentRepository.class);
         var courses = repositories.getRepository(CourseRepository.class);
+        var learningHistory = repositories.getRepository(LearningHistoryRepository.class);
         enrollmentService = new CourseEnrollmentServiceImpl(enrollments, courses, users);
         realPlans = repositories.getRepository(LearningPathPlanRepository.class);
         plans = mock(LearningPathPlanRepository.class, delegatesTo(realPlans));
         ai = mock(AiCoreClient.class);
         mastery = new LearnerMasteryServiceImpl(repositories.getRepository(LearnerMasteryRepository.class),
                 repositories.getRepository(LearnerMasteryHistoryRepository.class), users,
-                courses, enrollments,
+                courses, learningHistory, enrollments,
                 repositories.getRepository(LearningPathStepRepository.class));
         var target = new LearningPathServiceImpl(ai, new ObjectMapper(), users,
-                courses, enrollments,
+                courses, learningHistory, enrollments,
                 repositories.getRepository(DocumentRepository.class), plans,
                 repositories.getRepository(LearningPathStepRepository.class), manager,
                 mastery);

@@ -14,32 +14,6 @@ import java.util.List;
 
 @Repository
 public interface CourseRepository extends JpaRepository<Course, Long> {
-    interface LearningCourse {
-        Long getCourseId();
-        String getCourseName();
-        boolean getCanStudy();
-        boolean getIsPublic();
-    }
-
-    @Query("""
-        select c.courseId as courseId, c.courseName as courseName, c.isPublic as isPublic,
-               case when e.enrollmentId is not null then true else false end as canStudy
-        from Course c left join CourseEnrollment e on e.course = c and e.user = :learner
-        where c.notebook = false and (e.enrollmentId is not null
-            or exists (select 1 from LearningPathPlan p where p.course = c and p.learner = :learner)
-            or exists (select 1 from LearnerMastery m where m.course = c and m.learner = :learner))
-        order by canStudy desc, c.courseName, c.courseId
-        """)
-    List<LearningCourse> findLearningCourses(@Param("learner") User learner);
-
-    @Query("""
-        select case when count(c) > 0 then true else false end from Course c
-        where c = :course and c.notebook = false and (
-            exists (select 1 from LearningPathPlan p where p.course = c and p.learner = :learner)
-            or exists (select 1 from LearnerMastery m where m.course = c and m.learner = :learner))
-        """)
-    boolean hasLearningHistory(@Param("course") Course course, @Param("learner") User learner);
-
     @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
     @org.springframework.data.jpa.repository.Query("select c from Course c where c.courseId = :id")
     Optional<Course> findLockedSettingsCourse(@org.springframework.data.repository.query.Param("id") Long id);

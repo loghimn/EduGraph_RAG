@@ -18,6 +18,7 @@ public class LearnerMasteryServiceImpl implements LearnerMasteryService {
     private final LearnerMasteryHistoryRepository histories;
     private final UserRepository users;
     private final CourseRepository courses;
+    private final LearningHistoryRepository learningHistory;
     private final CourseEnrollmentRepository enrollments;
     private final LearningPathStepRepository steps;
 
@@ -155,7 +156,7 @@ public class LearnerMasteryServiceImpl implements LearnerMasteryService {
 
     private Course historyCourse(Long id, User user) {
         Course course = courses.findById(id).orElseThrow(() -> new AppException(ErrorCode.COURSE_NOT_FOUND));
-        if (!canStudy(course, user) && !courses.hasLearningHistory(course, user)) throw new AppException(ErrorCode.ACCESS_DENIED);
+        if (!canStudy(course, user) && !learningHistory.hasLearningHistory(course, user)) throw new AppException(ErrorCode.ACCESS_DENIED);
         return course;
     }
 

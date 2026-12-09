@@ -40,6 +40,7 @@ public class LearningPathServiceImpl implements LearningPathService {
     private final ObjectMapper objectMapper;
     private final UserRepository userRepository;
     private final CourseRepository courseRepository;
+    private final LearningHistoryRepository learningHistory;
     private final CourseEnrollmentRepository enrollmentRepository;
     private final DocumentRepository documentRepository;
     private final LearningPathPlanRepository planRepository;
@@ -50,7 +51,7 @@ public class LearningPathServiceImpl implements LearningPathService {
     @Override
     @Transactional(readOnly = true)
     public List<LearningCourse> listCourses() {
-        return courseRepository.findLearningCourses(currentUser()).stream()
+        return learningHistory.findLearningCourses(currentUser()).stream()
                 .map(c -> new LearningCourse(c.getCourseId(), c.getCourseName(), c.getCanStudy(), c.getIsPublic()))
                 .toList();
     }
@@ -125,7 +126,7 @@ public class LearningPathServiceImpl implements LearningPathService {
         if (page < 0 || size < 1 || size > 100) throw new AppException(ErrorCode.INVALID_PARAMETER);
         User learner = currentUser();
         Course course = findCourse(courseId);
-        if (!canStudy(course, learner) && !courseRepository.hasLearningHistory(course, learner)) {
+        if (!canStudy(course, learner) && !learningHistory.hasLearningHistory(course, learner)) {
             throw new AppException(ErrorCode.ACCESS_DENIED);
         }
         PageRequest pageable = PageRequest.of(page, size,
