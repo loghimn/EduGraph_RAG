@@ -18,6 +18,7 @@ def test_knowledge_graph_returns_concepts_and_prerequisite_edges(monkeypatch):
         language="en",
         order=1,
         difficulty=2,
+        document_ids=["12", "13"],
     )
     graph.add_node("concept-b", name="Concept B", order=2)
     graph.add_edge("concept-a", "concept-b", status="CONFIRMED", score=0.9)
@@ -46,6 +47,7 @@ def test_knowledge_graph_returns_concepts_and_prerequisite_edges(monkeypatch):
                 "language": "en",
                 "order": 1,
                 "difficulty": 2,
+                "document_ids": ["12", "13"],
             },
             {
                 "id": "concept-b",
@@ -55,6 +57,7 @@ def test_knowledge_graph_returns_concepts_and_prerequisite_edges(monkeypatch):
                 "language": "mixed",
                 "order": 2,
                 "difficulty": None,
+                "document_ids": [],
             },
         ],
         "edges": [
