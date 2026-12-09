@@ -24,6 +24,7 @@ async def get_knowledge_graph(
             "language": data.get("language", "mixed"),
             "order": data.get("order", 0),
             "difficulty": data.get("difficulty"),
+            "document_ids": data.get("document_ids", []),
         }
         for concept_id, data in graph.nodes(data=True)
     ]

@@ -34,10 +34,12 @@ async def load_graph_from_neo4j(course_id: str) -> Tuple[nx.DiGraph, Dict[str, A
     q_concepts = """
     MATCH (c:Concept {course_id: $course_id})
     WHERE coalesce(c.status, 'ACTIVE') = 'ACTIVE'
+    OPTIONAL MATCH (c)<-[:MENTIONS]-(ch:Chunk {course_id: $course_id})
+    WITH c, collect(DISTINCT ch.doc_id) AS document_ids
     RETURN c.id AS id, c.key AS key, c.name AS name,
            coalesce(c.aliases, []) AS aliases,
            coalesce(c.language, 'mixed') AS language,
-           coalesce(c.order, 0) AS order, c.difficulty AS difficulty
+           coalesce(c.order, 0) AS order, c.difficulty AS difficulty, document_ids
     """
     # 2. Lấy cạnh PREREQUISITE_OF không phải REJECTED
     q_edges = """
@@ -78,6 +80,7 @@ async def load_graph_from_neo4j(course_id: str) -> Tuple[nx.DiGraph, Dict[str, A
             language=n.get("language", "mixed"),
             order=n["order"],
             difficulty=n.get("difficulty"),
+            document_ids=n["document_ids"],
         )
 
     for e in edges_data:
