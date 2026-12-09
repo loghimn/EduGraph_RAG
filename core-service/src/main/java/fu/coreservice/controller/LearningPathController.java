@@ -13,11 +13,18 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import java.net.URI;
+import java.util.List;
 
 @RestController
 @RequiredArgsConstructor
 public class LearningPathController {
     private final LearningPathService service;
+
+    @GetMapping("/api/learning-paths/courses")
+    public ApiResponse<List<LearningPathService.LearningCourse>> listCourses() {
+        return ApiResponse.<List<LearningPathService.LearningCourse>>builder()
+                .success(true).data(service.listCourses()).build();
+    }
 
     @PostMapping("/api/courses/{courseId}/learning-paths")
     public ResponseEntity<ApiResponse<LearningPathDetail>> create(

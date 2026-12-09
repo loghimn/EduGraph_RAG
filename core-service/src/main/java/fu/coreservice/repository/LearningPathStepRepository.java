@@ -27,6 +27,14 @@ public interface LearningPathStepRepository extends JpaRepository<LearningPathSt
     List<ConceptName> findConceptNamesForCourse(@Param("courseId") Long courseId,
                                               @Param("conceptIds") java.util.Collection<String> conceptIds);
 
+    @Query("""
+            select s.neo4jConceptId as conceptId, s.conceptLabel as name
+            from LearningPathStep s where s.plan.learner = :learner and s.plan.course = :course
+            order by s.plan.generatedAt desc, s.stepId desc
+            """)
+    List<ConceptName> findSavedConceptNames(@Param("learner") fu.coreservice.entity.User learner,
+                                           @Param("course") fu.coreservice.entity.Course course);
+
     interface PlanStepCounts {
         Long getPlanId();
         Long getTotal();

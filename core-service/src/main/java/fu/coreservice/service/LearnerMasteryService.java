@@ -7,7 +7,8 @@ import java.util.Collection;
 import java.util.List;
 
 public interface LearnerMasteryService {
-    record MasteryView(String conceptId, MasteryStatus status, Boolean selfRated, LocalDateTime updatedAt) {}
+    record MasteryView(String conceptId, MasteryStatus status, Boolean selfRated, LocalDateTime updatedAt,
+                       String conceptName) {}
     record HistoryView(Long historyId, MasteryStatus oldStatus, MasteryStatus newStatus,
                        String changedBy, LocalDateTime changedAt) {}
 
