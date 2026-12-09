@@ -1,5 +1,6 @@
 package fu.coreservice.service;
 
+import fu.coreservice.service.impl.CourseEnrollmentServiceImpl;
 import fu.coreservice.service.impl.LearningPathServiceImpl;
 import fu.coreservice.service.impl.LearnerMasteryServiceImpl;
 
@@ -49,6 +50,7 @@ class LearningPathServiceTest {
     private String learnerEmail;
     private UserRepository users;
     private CourseEnrollmentRepository enrollments;
+    private CourseEnrollmentService enrollmentService;
     private LearnerMasteryService mastery;
 
     @BeforeEach
@@ -67,14 +69,17 @@ class LearningPathServiceTest {
         var repositories = new JpaRepositoryFactory(em);
         users = repositories.getRepository(UserRepository.class);
         enrollments = repositories.getRepository(CourseEnrollmentRepository.class);
+        var courses = repositories.getRepository(CourseRepository.class);
+        enrollmentService = new CourseEnrollmentServiceImpl(enrollments, courses, users);
         realPlans = repositories.getRepository(LearningPathPlanRepository.class);
         plans = mock(LearningPathPlanRepository.class, delegatesTo(realPlans));
         ai = mock(AiCoreClient.class);
         mastery = new LearnerMasteryServiceImpl(repositories.getRepository(LearnerMasteryRepository.class),
                 repositories.getRepository(LearnerMasteryHistoryRepository.class), users,
-                repositories.getRepository(CourseRepository.class), enrollments);
+                courses, enrollments,
+                repositories.getRepository(LearningPathStepRepository.class));
         var target = new LearningPathServiceImpl(ai, new ObjectMapper(), users,
-                repositories.getRepository(CourseRepository.class), enrollments,
+                courses, enrollments,
                 repositories.getRepository(DocumentRepository.class), plans,
                 repositories.getRepository(LearningPathStepRepository.class), manager,
                 mastery);
@@ -156,19 +161,44 @@ class LearningPathServiceTest {
     }
 
     @Test
-    void rechecksEnrollmentForSavedPlan() {
-        when(ai.createLearningPathPlan(any())).thenReturn(generated(LearningPathMode.COURSE));
-        Long id = service.create(courseId, request(LearningPathMode.COURSE, null)).plan().planId();
-        removeEnrollment();
-        assertEquals(ErrorCode.ACCESS_DENIED, assertThrows(AppException.class,
-                () -> service.get(id)).getErrorCode());
-        assertEquals(ErrorCode.ACCESS_DENIED, assertThrows(AppException.class,
-                () -> service.list(courseId, null, 0, 20)).getErrorCode());
+    void enrollmentLossPreservesOwnHistoryAndRejoiningRestoresAccess() {
+        var plan = createSavedPlan();
+        Long id = plan.plan().planId();
+        var firstStep = plan.steps().getFirst();
+        service.updateStep(id, firstStep.stepId(), update(PathStepStatus.COMPLETED));
+        tx.executeWithoutResult(status -> plans.findById(id).orElseThrow().getCourse().setPublic(true));
+        assertTrue(service.listCourses().getFirst().canStudy());
+        tx.executeWithoutResult(status -> enrollmentService.leaveCourse(courseId));
+
+        var courses = service.listCourses();
+        assertEquals(1, courses.size());
+        assertEquals(courseId, courses.getFirst().courseId());
+        assertFalse(courses.getFirst().canStudy());
+        assertTrue(courses.getFirst().isPublic());
+        assertEquals(id, service.list(courseId, null, 0, 20).getContent().getFirst().planId());
+        var history = service.get(id);
+        assertEquals(1, history.plan().completedSteps());
+        assertTrue(history.steps().stream().noneMatch(step -> step.isUnlocked()));
+        var savedConcept = tx.execute(status -> mastery.list(courseId)).stream()
+                .filter(item -> item.conceptId().equals(firstStep.conceptId())).findFirst().orElseThrow();
+        assertEquals(firstStep.conceptLabel(), savedConcept.conceptName());
+        assertEquals(MasteryStatus.MASTERED, savedConcept.status());
+        assertFalse(tx.execute(status -> mastery.history(courseId, firstStep.conceptId())).isEmpty());
+        assertEquals(ErrorCode.ACCESS_DENIED, assertThrows(AppException.class, () ->
+                tx.execute(status -> mastery.update(courseId, firstStep.conceptId(), MasteryStatus.NOT_STARTED))).getErrorCode());
+
+        tx.executeWithoutResult(status -> enrollmentService.enrollCourse(courseId));
+        assertTrue(service.listCourses().getFirst().canStudy());
+        assertEquals(history.plan().completedSteps(), service.get(id).plan().completedSteps());
+        assertTrue(service.get(id).steps().stream().anyMatch(step -> step.isUnlocked()));
     }
 
     @Test
     void deniesNonEnrolledUserAndUnauthenticatedUserBeforeAiCall() {
         removeEnrollment();
+        assertTrue(service.listCourses().isEmpty());
+        assertEquals(ErrorCode.ACCESS_DENIED, assertThrows(AppException.class,
+                () -> service.list(courseId, null, 0, 20)).getErrorCode());
         assertEquals(ErrorCode.ACCESS_DENIED, assertThrows(AppException.class,
                 () -> service.create(courseId, request(LearningPathMode.COURSE, null))).getErrorCode());
         SecurityContextHolder.clearContext();

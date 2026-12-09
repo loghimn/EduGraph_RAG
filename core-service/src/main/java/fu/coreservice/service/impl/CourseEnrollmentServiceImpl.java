@@ -95,7 +95,7 @@ public class CourseEnrollmentServiceImpl implements CourseEnrollmentService {
     public void leaveCourse(Long courseId) {
         String email = SecurityUtils.getCurrentUserEmail();
 
-        User currentUser = userRepository.findByEmail(email)
+        User currentUser = userRepository.findLockedByEmail(email)
                 .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND));
 
         CourseEnrollment enrollment = courseEnrollmentRepository.findByCourse_CourseIdAndUser(courseId, currentUser)

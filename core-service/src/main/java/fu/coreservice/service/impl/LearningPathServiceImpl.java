@@ -47,6 +47,14 @@ public class LearningPathServiceImpl implements LearningPathService {
     private final PlatformTransactionManager transactionManager;
     private final LearnerMasteryService masteryService;
 
+    @Override
+    @Transactional(readOnly = true)
+    public List<LearningCourse> listCourses() {
+        return courseRepository.findLearningCourses(currentUser()).stream()
+                .map(c -> new LearningCourse(c.getCourseId(), c.getCourseName(), c.getCanStudy(), c.getIsPublic()))
+                .toList();
+    }
+
     // No database transaction is held while waiting for Python.
     @Override
     public LearningPathDetail create(Long courseId, CreateLearningPathRequest request) {
@@ -115,12 +123,16 @@ public class LearningPathServiceImpl implements LearningPathService {
     @Override
     public PageResponse<LearningPathSummary> list(Long courseId, LearningPathStatus status, int page, int size) {
         if (page < 0 || size < 1 || size > 100) throw new AppException(ErrorCode.INVALID_PARAMETER);
-        Access access = requireAccess(courseId, currentUser());
+        User learner = currentUser();
+        Course course = findCourse(courseId);
+        if (!canStudy(course, learner) && !courseRepository.hasLearningHistory(course, learner)) {
+            throw new AppException(ErrorCode.ACCESS_DENIED);
+        }
         PageRequest pageable = PageRequest.of(page, size,
                 Sort.by(Sort.Direction.DESC, "generatedAt", "planId"));
         Page<LearningPathPlan> plans = status == null
-                ? planRepository.findByLearnerAndCourse(access.user(), access.course(), pageable)
-                : planRepository.findByLearnerAndCourseAndStatus(access.user(), access.course(), status, pageable);
+                ? planRepository.findByLearnerAndCourse(learner, course, pageable)
+                : planRepository.findByLearnerAndCourseAndStatus(learner, course, status, pageable);
         List<Long> ids = plans.getContent().stream().map(LearningPathPlan::getPlanId).toList();
         Map<Long, LearningPathStepRepository.PlanStepCounts> counts = ids.isEmpty() ? Map.of()
                 : stepRepository.countStepsForPlans(ids, PathStepStatus.COMPLETED).stream()
@@ -140,8 +152,9 @@ public class LearningPathServiceImpl implements LearningPathService {
     public LearningPathDetail get(Long planId) {
         LearningPathPlan plan = planRepository.findByPlanIdAndLearner(planId, currentUser())
                 .orElseThrow(() -> new AppException(ErrorCode.LEARNING_PATH_NOT_FOUND));
-        requireAccess(plan.getCourse().getCourseId(), plan.getLearner());
-        return detail(plan, List.of());
+        boolean canStudy = canStudy(plan.getCourse(), plan.getLearner());
+        if (!canStudy && plan.getCourse().isNotebook()) throw new AppException(ErrorCode.ACCESS_DENIED);
+        return detail(plan, List.of(), canStudy);
     }
 
     @Transactional
@@ -196,6 +209,10 @@ public class LearningPathServiceImpl implements LearningPathService {
     }
 
     private LearningPathDetail detail(LearningPathPlan plan, List<String> warnings) {
+        return detail(plan, warnings, true);
+    }
+
+    private LearningPathDetail detail(LearningPathPlan plan, List<String> warnings, boolean canStudy) {
         var orderedSteps = plan.getSteps().stream()
                 .sorted(Comparator.comparing(LearningPathStep::getStepOrder)).toList();
         long completed = orderedSteps.stream().filter(s -> s.getStatus() == PathStepStatus.COMPLETED).count();
@@ -203,7 +220,7 @@ public class LearningPathServiceImpl implements LearningPathService {
                 plan.getGoals().stream().map(LearningPathGoal::getNeo4jConceptId).sorted().toList(),
                 orderedSteps.stream().map(s -> new LearningPathDetail.Step(s.getStepId(), s.getNeo4jConceptId(),
                         s.getConceptLabel(), s.getStepOrder(), s.getStageLevel(), s.getOutsideDocument(),
-                        s.getStatus(), s.getCompletedAt(), isUnlocked(plan, s), s.getDifficulty(), s.getDifficultyRated())).toList(), warnings);
+                        s.getStatus(), s.getCompletedAt(), canStudy && isUnlocked(plan, s), s.getDifficulty(), s.getDifficultyRated())).toList(), warnings);
     }
 
     private LearningPathSummary summary(LearningPathPlan plan, long total, long completed) {
@@ -219,13 +236,18 @@ public class LearningPathServiceImpl implements LearningPathService {
     }
 
     private Access requireAccess(Long courseId, User user) {
-        Course course = courseRepository.findById(courseId)
-                .orElseThrow(() -> new AppException(ErrorCode.COURSE_NOT_FOUND));
-        if (!course.getUser().getUserId().equals(user.getUserId())
-                && !enrollmentRepository.existsByCourse_CourseIdAndUser(courseId, user)) {
-            throw new AppException(ErrorCode.ACCESS_DENIED);
-        }
+        Course course = findCourse(courseId);
+        if (!canStudy(course, user)) throw new AppException(ErrorCode.ACCESS_DENIED);
         return new Access(user, course);
+    }
+
+    private Course findCourse(Long courseId) {
+        return courseRepository.findById(courseId).orElseThrow(() -> new AppException(ErrorCode.COURSE_NOT_FOUND));
+    }
+
+    private boolean canStudy(Course course, User user) {
+        return course.getUser().getUserId().equals(user.getUserId())
+                || (!course.isNotebook() && enrollmentRepository.existsByCourse_CourseIdAndUser(course.getCourseId(), user));
     }
 
     private Document requireDocument(Long courseId, Long documentId) {

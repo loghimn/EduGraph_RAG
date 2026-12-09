@@ -6,8 +6,12 @@ import fu.coreservice.dto.learningpath.LearningPathDetail;
 import fu.coreservice.dto.learningpath.LearningPathSummary;
 import fu.coreservice.dto.learningpath.UpdateLearningPathStepRequest;
 import fu.coreservice.entity.LearningPathStatus;
+import java.util.List;
 
 public interface LearningPathService {
+    record LearningCourse(Long courseId, String courseName, boolean canStudy, boolean isPublic) {}
+
+    List<LearningCourse> listCourses();
 
     LearningPathDetail create(Long courseId, CreateLearningPathRequest request);
 

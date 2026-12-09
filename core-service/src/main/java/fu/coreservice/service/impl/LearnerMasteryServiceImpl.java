@@ -19,6 +19,7 @@ public class LearnerMasteryServiceImpl implements LearnerMasteryService {
     private final UserRepository users;
     private final CourseRepository courses;
     private final CourseEnrollmentRepository enrollments;
+    private final LearningPathStepRepository steps;
 
     @Override
     @Transactional(readOnly = true)
@@ -36,22 +37,32 @@ public class LearnerMasteryServiceImpl implements LearnerMasteryService {
     @Transactional(readOnly = true)
     public List<MasteryView> list(Long courseId) {
         User user = currentUser(false);
-        Course course = access(courseId, user);
-        return masteries.findByLearnerAndCourse(user, course).stream().map(this::view).toList();
+        Course course = historyCourse(courseId, user);
+        List<LearnerMastery> records = masteries.findByLearnerAndCourse(user, course);
+        if (records.isEmpty() || canStudy(course, user)) return records.stream().map(this::view).toList();
+        Map<String, String> labels = new HashMap<>();
+        for (var step : steps.findSavedConceptNames(user, course)) {
+            if (step.getName() != null && !step.getName().isBlank() && !step.getName().equals(step.getConceptId())) {
+                labels.putIfAbsent(step.getConceptId(), step.getName());
+            }
+        }
+        return records.stream().map(record -> view(record, labels.get(record.getNeo4jConceptId()))).toList();
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<String> knownConcepts(Long courseId) {
-        return list(courseId).stream().filter(m -> m.status() == MasteryStatus.MASTERED)
-                .map(MasteryView::conceptId).sorted().toList();
+        User user = currentUser(false);
+        return masteries.findByLearnerAndCourse(user, access(courseId, user)).stream()
+                .filter(m -> m.getMasteryStatus() == MasteryStatus.MASTERED)
+                .map(LearnerMastery::getNeo4jConceptId).sorted().toList();
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<HistoryView> history(Long courseId, String conceptId) {
         User user = currentUser(false);
-        Course course = access(courseId, user);
+        Course course = historyCourse(courseId, user);
         return masteries.findByLearnerAndCourseAndNeo4jConceptId(user, course, conceptId)
                 .map(m -> histories.findByMasteryOrderByChangedAtDesc(m).stream()
                         .map(h -> new HistoryView(h.getHistoryId(), h.getOldStatus(), h.getNewStatus(),
@@ -126,7 +137,10 @@ public class LearnerMasteryServiceImpl implements LearnerMasteryService {
     }
 
     private MasteryView view(LearnerMastery m) {
-        return new MasteryView(m.getNeo4jConceptId(), m.getMasteryStatus(), m.getIsSelfRated(), m.getUpdatedAt());
+        return view(m, null);
+    }
+    private MasteryView view(LearnerMastery m, String conceptName) {
+        return new MasteryView(m.getNeo4jConceptId(), m.getMasteryStatus(), m.getIsSelfRated(), m.getUpdatedAt(), conceptName);
     }
     private User currentUser(boolean lock) {
         String email = SecurityUtils.getCurrentUserEmail();
@@ -135,8 +149,18 @@ public class LearnerMasteryServiceImpl implements LearnerMasteryService {
     }
     private Course access(Long id, User user) {
         Course course = courses.findById(id).orElseThrow(() -> new AppException(ErrorCode.COURSE_NOT_FOUND));
-        if (!course.getUser().getUserId().equals(user.getUserId())
-                && !enrollments.existsByCourse_CourseIdAndUser(id, user)) throw new AppException(ErrorCode.ACCESS_DENIED);
+        if (!canStudy(course, user)) throw new AppException(ErrorCode.ACCESS_DENIED);
         return course;
+    }
+
+    private Course historyCourse(Long id, User user) {
+        Course course = courses.findById(id).orElseThrow(() -> new AppException(ErrorCode.COURSE_NOT_FOUND));
+        if (!canStudy(course, user) && !courses.hasLearningHistory(course, user)) throw new AppException(ErrorCode.ACCESS_DENIED);
+        return course;
+    }
+
+    private boolean canStudy(Course course, User user) {
+        return course.getUser().getUserId().equals(user.getUserId())
+                || (!course.isNotebook() && enrollments.existsByCourse_CourseIdAndUser(course.getCourseId(), user));
     }
 }
