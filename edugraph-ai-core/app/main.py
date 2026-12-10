@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app.core.embedding import EmbeddingModel
+from app.core.ai_usage import init_usage_schema
 from app.db.neo4j_client import neo4j_client
 from app.config import settings
 
@@ -28,6 +29,7 @@ async def lifespan(app: FastAPI):
         # Warm up and recover only after Neo4j connectivity has been verified.
         embed_model = EmbeddingModel()
         embed_model.load()
+        await init_usage_schema()
         from app.services.ingest import recover_processing_documents
         await recover_processing_documents()
         yield
@@ -86,3 +88,6 @@ app.include_router(concept_lifecycle_router)
 
 from app.api.graph_editor import router as graph_editor_router
 app.include_router(graph_editor_router)
+
+from app.api.ai_usage import router as ai_usage_router
+app.include_router(ai_usage_router)

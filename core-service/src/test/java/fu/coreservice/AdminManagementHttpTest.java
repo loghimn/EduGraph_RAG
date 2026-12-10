@@ -2,6 +2,7 @@ package fu.coreservice;
 
 import com.fasterxml.jackson.databind.*;
 import fu.coreservice.client.AiCoreClient;
+import fu.coreservice.dto.admin.AdminAiUsageResponse;
 import fu.coreservice.dto.admin.UpdateAdminUserRequest;
 import fu.coreservice.entity.*;
 import fu.coreservice.exception.AppException;
@@ -22,8 +23,11 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import java.util.*;
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.concurrent.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -79,6 +83,26 @@ class AdminManagementHttpTest {
         }
         send(post("/api/admin/users"), studentToken, Map.of(), 403);
         send(patch("/api/admin/users/" + student.getUserId()), studentToken, update(detail(student.getUserId())), 403);
+    }
+    @Test void spendingIsAdminOnlyAndResolvesEduGraphAccounts() throws Exception {
+        var student = seed(UserRole.STUDENT);
+        var studentToken = login(student.getEmail()).path("accessToken").asText();
+        var date = LocalDate.of(2026, 1, 15);
+        var cost = new BigDecimal("0.001965");
+        var totals = new AdminAiUsageResponse.Totals(cost, 2, 1);
+        var row = new AdminAiUsageResponse.Row(student.getUserId().toString(), null, "18", "chat", cost, 2, 1);
+        var page = new AdminAiUsageResponse.Page(List.of(row), false);
+        when(ai.getAiUsage(date, date, "day", "month", 0, 0, null, "chat")).thenReturn(
+                new AdminAiUsageResponse(date, date, date, totals, totals, totals, List.of(), null, null, page, page));
+        String path = "/api/admin/ai-usage";
+        send(get(path), null, null, 401);
+        send(get(path), studentToken, null, 403);
+        var report = send(get(path).param("start", date.toString()).param("end", date.toString())
+                .param("feature", "chat"), token, null, 200).path("data");
+        assertThat(report.path("start").asText()).isEqualTo("2026-01-15");
+        assertThat(report.path("accounts").path("items").get(0).path("username").asText()).isEqualTo(student.getUsername());
+        assertThat(report.path("accounts").path("items").get(0).path("feature").asText()).isEqualTo("chat");
+        assertThat(report.path("sessions").path("items").get(0).path("sessionId").asText()).isEqualTo("18");
     }
     @Test void createInstructorUsesPendingApprovalAndExistingReviewFlow() throws Exception {
         String email = UUID.randomUUID() + "@example.invalid";

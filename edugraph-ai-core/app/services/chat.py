@@ -6,6 +6,7 @@ import logging
 from typing import Optional, List, Dict, Any, AsyncGenerator
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
+from app.core.ai_usage import usage_actor
 
 from app.config import settings
 from app.db import graph_repository
@@ -349,15 +350,32 @@ async def _chat_explain_events(
         yield format_sse("done", {})
 
 
+async def _tracked_chat_stream(req: ChatRequest):
+    stream = chat_explain_stream_generator(
+        req.course_id, req.message, req.concept_ids, req.authorized_course_ids,
+        [item.model_dump() for item in req.history],
+        [item.model_dump() for item in req.reply_context], req.course_names, req.graph_relationship,
+        req.known_concepts_by_course, req.course_settings_by_course, req.public_courses,
+    )
+    try:
+        while True:
+            with usage_actor("chat", req.user_id, req.course_id, req.session_id):
+                try:
+                    frame = await anext(stream)
+                except StopAsyncIteration:
+                    return
+            yield frame
+    finally:
+        with usage_actor("chat", req.user_id, req.course_id, req.session_id):
+            await stream.aclose()
+
+
 def chat_endpoint(req: ChatRequest):
     # A course authorized by Java may not have a Neo4j graph yet. Discovery must
     # also work for an empty corpus, rather than returning a graph-level 404.
 
     return StreamingResponse(
-        chat_explain_stream_generator(req.course_id, req.message, req.concept_ids, req.authorized_course_ids,
-                                      [item.model_dump() for item in req.history],
-                                      [item.model_dump() for item in req.reply_context], req.course_names, req.graph_relationship,
-                                      req.known_concepts_by_course, req.course_settings_by_course, req.public_courses),
+        _tracked_chat_stream(req),
         media_type="text/event-stream"
     )
 

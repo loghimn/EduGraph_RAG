@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Header, Query, BackgroundTasks, UploadFile, File
 from typing import Annotated
 from app.core.identifiers import DocumentId
+from app.core.ai_usage import usage_actor
 from app.core.internal_auth import verify_internal_key
 from app.schemas.ingest import IngestRequest, PublishRequest, UpdateDraftRequest
 from app.services import ingest as service
@@ -28,13 +29,15 @@ async def publish_document(doc_id: DocumentId, request: PublishRequest,
 async def update_document_draft(doc_id: DocumentId, request: UpdateDraftRequest,
                                 course_id: str, user_id: str, x_internal_key: Annotated[str, Header()]):
     verify_internal_key(x_internal_key)
-    return await document_review.update_draft(doc_id, course_id, user_id, request)
+    with usage_actor("document_review", user_id, course_id):
+        return await document_review.update_draft(doc_id, course_id, user_id, request)
 
 
 @router.post('/ingest')
 async def ingest_document(req: IngestRequest, x_internal_key: Annotated[str, Header()]):
     verify_internal_key(x_internal_key)
-    return await service.ingest_document(req=req)
+    with usage_actor("document_ingestion", req.user_id, req.course_id):
+        return await service.ingest_document(req=req)
 
 
 @router.patch('/documents/{doc_id}/pause')

@@ -77,6 +77,7 @@ public class ChatMessageServiceImpl implements ChatMessageService {
                 .courseSettingsByCourse(courseSettings.forChat(authorizedCourseIds))
                 .knownConceptsByCourse(courseId == null ? masteryService.knownForChat(authorizedCourseIds) : Map.of(courseId.toString(), masteryService.knownConcepts(courseId)))
                 .userId(turn.userId().toString()).message(request.getMessage())
+                .sessionId(turn.sessionId().toString())
                 .history(turn.history())
                 .replyContext(turn.replyContext())
                 .graphRelationship(request.getGraphRelationship() == null ? null : Map.of(

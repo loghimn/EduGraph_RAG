@@ -1,4 +1,5 @@
 from pathlib import Path
+from decimal import Decimal
 from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +38,17 @@ class Settings(BaseSettings):
     # LLM Config
     MODEL_MAIN: str = "gpt-5.4-mini"
     MODEL_FALLBACK: str = "gemini-2.5-flash"
+    # USD per million text tokens: uncached input, cached input, output.
+    # JSON overrides can also represent free Gemini keys as [0, 0, 0].
+    AI_USAGE_PRICES: dict[str, tuple[Decimal, Decimal, Decimal]] | None = None
+
+    @field_validator("AI_USAGE_PRICES")
+    @classmethod
+    def valid_usage_prices(cls, prices):
+        if prices and any(not value.is_finite() or value < 0 for rates in prices.values() for value in rates):
+            raise ValueError("AI usage prices must be finite and nonnegative")
+        return prices
+
     LLM_JSON_MAX_OUTPUT_TOKENS: int = 3000
     LLM_CONCURRENCY: int = 3
     STREAM_FIRST_TOKEN_TIMEOUT: float = 8.0

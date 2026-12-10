@@ -1,0 +1,129 @@
+"""Record provider calls without persisting conversational content."""
+
+import asyncio
+import logging
+import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from uuid import uuid4
+
+from app.config import settings
+from app.db.neo4j_client import neo4j_client
+
+logger = logging.getLogger(__name__)
+REPORT_ZONE = timezone(timedelta(hours=7), "Asia/Ho_Chi_Minh")
+USD_NANOS = 1_000_000_000
+USAGE_DDL = (
+    "CREATE CONSTRAINT ai_usage_id IF NOT EXISTS FOR (u:AiUsage) REQUIRE u.id IS UNIQUE",
+    "CREATE INDEX ai_usage_day IF NOT EXISTS FOR (u:AiUsage) ON (u.day)",
+)
+
+# Standard text rates in USD per million tokens. Deployment overrides take precedence.
+# https://developers.openai.com/api/docs/models/gpt-5.4-mini
+# https://ai.google.dev/gemini-api/docs/pricing#gemini-2.5-flash
+DEFAULT_RATES = {
+    "openai:gpt-5.4-mini": tuple(map(Decimal, ("0.75", "0.075", "4.50"))),
+    "gemini:gemini-2.5-flash": tuple(map(Decimal, ("0.30", "0.03", "2.50"))),
+}
+
+
+@dataclass(frozen=True)
+class UsageActor:
+    feature: str = "system"
+    user_id: str | None = None
+    course_id: str | None = None
+    session_id: str | None = None
+
+
+actor: ContextVar[UsageActor] = ContextVar("ai_usage_actor", default=UsageActor())
+
+
+@contextmanager
+def usage_actor(feature: str, user_id: str, course_id: str | None, session_id: str | None = None):
+    token = actor.set(UsageActor(feature, user_id, course_id, session_id))
+    try:
+        yield
+    finally:
+        actor.reset(token)
+
+
+def usage_values(provider, model, usage, service_tier=None):
+    prompt = getattr(usage, "prompt_tokens", None)
+    output = getattr(usage, "completion_tokens", None)
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = getattr(details, "cached_tokens", None) or 0
+    rates = {**DEFAULT_RATES, **(settings.AI_USAGE_PRICES or {})}
+    key = f"{provider}:{model}"
+    # OpenAI can return a dated snapshot of the requested model.
+    alias = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model) if provider == "openai" else model
+    price = rates.get(f"{key}:{service_tier}") or rates.get(f"{provider}:{alias}:{service_tier}")
+    if price is None and service_tier in (None, "default", "standard"):
+        price = rates.get(key, rates.get(f"{provider}:{alias}"))
+    cost = None
+    if (
+        price is not None and isinstance(prompt, int) and isinstance(output, int)
+        and 0 <= cached <= prompt and output >= 0 and not getattr(details, "cache_write_tokens", 0)
+    ):
+        input_price, cached_price, output_price = price
+        usd_nanos = ((prompt - cached) * input_price + cached * cached_price + output * output_price) * 1000
+        cost = int(usd_nanos.to_integral_value(rounding=ROUND_HALF_UP))
+    return {
+        "model": model, "input_tokens": prompt, "cached_input_tokens": cached if prompt is not None else None,
+        "output_tokens": output, "cost_nanos": cost, "service_tier": service_tier,
+        "rates_usd_per_million": [str(value) for value in price] if cost is not None else None,
+    }
+
+
+async def init_usage_schema():
+    async with neo4j_client.driver.session() as session:
+        for statement in USAGE_DDL:
+            await (await session.run(statement)).consume()
+
+
+async def _write(statement: str, **parameters):
+    driver = neo4j_client.driver
+    if driver is None:
+        logger.warning("AI usage could not be stored because Neo4j is disconnected")
+        return
+    try:
+        async with asyncio.timeout(3):
+            await driver.execute_query(statement, parameters_=parameters)
+    except Exception:
+        logger.exception("Could not persist AI usage call %s", parameters["id"])
+
+
+@dataclass(frozen=True)
+class UsageCall:
+    id: str
+    provider: str
+    model: str
+    fields: dict
+
+    @classmethod
+    async def start(cls, provider: str, model: str):
+        current = actor.get()
+        now = datetime.now(timezone.utc)
+        call = cls(uuid4().hex, provider, model, {
+            "created_at": now, "day": now.astimezone(REPORT_ZONE).date().isoformat(),
+            "provider": provider, "model": model, "feature": current.feature,
+            "user_id": current.user_id, "course_id": current.course_id, "session_id": current.session_id,
+            "status": "unknown",
+        })
+        await _write("MERGE (u:AiUsage {id: $id}) ON CREATE SET u += $fields", id=call.id, fields=call.fields)
+        return call
+
+    async def complete(self, response):
+        model = getattr(response, "model", None) or self.model
+        fields = usage_values(self.provider, model, getattr(response, "usage", None),
+                              getattr(response, "service_tier", None))
+        fields["status"] = "priced" if fields["cost_nanos"] is not None else "unknown"
+        fields["provider_response_id"] = getattr(response, "id", None)
+        await _write("MERGE (u:AiUsage {id: $id}) SET u += $fields", id=self.id, fields=self.fields | fields)
+
+    async def reject_if_unbilled(self, error: Exception):
+        status = getattr(error, "status_code", None)
+        if status in (400, 401, 403, 404, 422, 429):
+            await _write("MATCH (u:AiUsage {id: $id}) SET u.status = 'rejected'", id=self.id)

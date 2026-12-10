@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import fu.coreservice.config.AiCoreProperties;
+import fu.coreservice.dto.admin.AdminAiUsageResponse;
 import fu.coreservice.dto.ai.AiChatRequest;
 import fu.coreservice.dto.ai.AiDocumentStatusResponse;
 import fu.coreservice.dto.ai.AiIngestRequest;
@@ -20,8 +21,10 @@ import java.io.IOException;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.ParameterizedTypeReference;
@@ -105,6 +108,28 @@ public class AiCoreClient {
             throw toAiCoreException(e.getStatusCode().value(), e.getResponseBodyAsString());
         } catch (RestClientException e) {
             throw unavailable(String.valueOf(documentId), e);
+        }
+    }
+
+    public AdminAiUsageResponse getAiUsage(LocalDate start, LocalDate end, String grain, String compare,
+                                           int accountsPage, int sessionsPage, Long sessionUser, String feature) {
+        try {
+            return restClient.get()
+                    .uri(uri -> uri.path("/internal/ai-usage")
+                            .queryParamIfPresent("start", Optional.ofNullable(start))
+                            .queryParamIfPresent("end", Optional.ofNullable(end))
+                            .queryParam("grain", grain)
+                            .queryParam("compare", compare)
+                            .queryParam("accounts_page", accountsPage)
+                            .queryParam("sessions_page", sessionsPage)
+                            .queryParamIfPresent("session_user", Optional.ofNullable(sessionUser))
+                            .queryParamIfPresent("feature", Optional.ofNullable(feature))
+                            .build())
+                    .retrieve().body(AdminAiUsageResponse.class);
+        } catch (RestClientResponseException e) {
+            throw toAiCoreException(e.getStatusCode().value(), e.getResponseBodyAsString());
+        } catch (RestClientException e) {
+            throw unavailable("ai-usage", e);
         }
     }
 

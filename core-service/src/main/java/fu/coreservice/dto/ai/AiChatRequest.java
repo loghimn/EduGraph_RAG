@@ -43,6 +43,9 @@ public class AiChatRequest {
     @JsonProperty("user_id")
     private String userId;
 
+    @JsonProperty("session_id")
+    private String sessionId;
+
     private String message;
 
     @JsonProperty("concept_ids")
