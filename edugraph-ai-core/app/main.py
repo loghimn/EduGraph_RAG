@@ -1,9 +1,11 @@
 import logging
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app.core.embedding import EmbeddingModel
+from app.core.ai_usage import init_usage_schema, shutdown_usage, usage_retry_worker
 from app.db.neo4j_client import neo4j_client
 from app.config import settings
 
@@ -23,11 +25,14 @@ for _noisy in ("httpx", "httpcore", "openai", "sentence_transformers", "PIL", "m
 async def lifespan(app: FastAPI):
     # Khởi tạo db
     await neo4j_client.connect()
+    usage_worker = None
     
     try:
         # Warm up and recover only after Neo4j connectivity has been verified.
         embed_model = EmbeddingModel()
         embed_model.load()
+        await init_usage_schema()
+        usage_worker = asyncio.create_task(usage_retry_worker(), name="ai-usage-retry")
         from app.services.ingest import recover_processing_documents
         await recover_processing_documents()
         yield
@@ -36,7 +41,10 @@ async def lifespan(app: FastAPI):
         try:
             await document_tasks.shutdown()
         finally:
-            await neo4j_client.close()
+            try:
+                await shutdown_usage(usage_worker)
+            finally:
+                await neo4j_client.close()
 
 app = FastAPI(title="EduGraph-RAG AI Core", lifespan=lifespan)
 
@@ -86,3 +94,9 @@ app.include_router(concept_lifecycle_router)
 
 from app.api.graph_editor import router as graph_editor_router
 app.include_router(graph_editor_router)
+
+from app.api.ai_usage import router as ai_usage_router
+app.include_router(ai_usage_router)
+
+from app.api.openai_reports import router as openai_reports_router
+app.include_router(openai_reports_router)

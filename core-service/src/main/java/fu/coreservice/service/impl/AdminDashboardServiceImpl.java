@@ -36,9 +36,10 @@ public class AdminDashboardServiceImpl implements AdminDashboardService {
             if (population.getRole() == UserRole.INSTRUCTOR && population.getApproval() == ApprovalStatus.PENDING) pending += count;
         }
         var now = LocalDateTime.now();
+        var documentCounts = documents.countStatuses(UploadStatus.COMPLETED, UploadStatus.FAILED, UploadStatus.CANCELLED);
         return new AdminDashboardResponse(now, total, students, instructors, admins, enabled, disabled, pending,
                 users.countByCreatedAtGreaterThanEqual(now.minusDays(7)), courses.countByNotebook(false), courses.countByNotebook(true),
-                documents.count(), documents.countByDocStatus(UploadStatus.COMPLETED), documents.countByDocStatus(UploadStatus.FAILED),
+                documentCounts.getTotal(), documentCounts.getCompleted(), documentCounts.getFailed(), documentCounts.getCancelled(),
                 activityLogs.countByStatusAndCreatedAtGreaterThanEqual(ActivityLogStatus.FAILED, now.minusHours(24)),
                 users.findAll(PageRequest.of(0, 5, Sort.by(Sort.Direction.DESC, "createdAt", "userId"))).map(AdminUserResponse::from).getContent(),
                 logs.listLogs(new ActivityLogFilter(0, 5, null, null, null, null, null, null)).getContent());

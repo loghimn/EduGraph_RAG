@@ -1,0 +1,1 @@
+A stack stores elements in last-in first-out order. A push operation adds an element to the top of the stack. A pop operation removes the top element. A queue, in contrast, removes the oldest element first. Example reference 1796903584696392

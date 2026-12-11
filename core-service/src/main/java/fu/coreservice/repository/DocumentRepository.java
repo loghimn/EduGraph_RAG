@@ -19,6 +19,24 @@ public interface DocumentRepository extends JpaRepository<Document, Long> {
 
     long countByDocStatus(UploadStatus status);
 
+    interface StatusCounts {
+        long getTotal();
+        long getCompleted();
+        long getFailed();
+        long getCancelled();
+    }
+
+    @Query("""
+            select count(d) as total,
+                   coalesce(sum(case when d.docStatus = :completed then 1 else 0 end), 0) as completed,
+                   coalesce(sum(case when d.docStatus = :failed then 1 else 0 end), 0) as failed,
+                   coalesce(sum(case when d.docStatus = :cancelled then 1 else 0 end), 0) as cancelled
+            from Document d
+            """)
+    StatusCounts countStatuses(@Param("completed") UploadStatus completed,
+                               @Param("failed") UploadStatus failed,
+                               @Param("cancelled") UploadStatus cancelled);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select d from Document d where d.documentId = :id")
     Optional<Document> findForUpdate(@Param("id") Long documentId);

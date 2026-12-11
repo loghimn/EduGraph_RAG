@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
 import openai
 from openai import AsyncOpenAI
@@ -10,10 +11,20 @@ from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_excep
 from app.config import settings
 from app.core.errors import LLMUnavailableError
 from app.core.cache import cache, generate_cache_key
+from app.core.ai_usage import UsageCall
 
 logger = logging.getLogger(__name__)
 
 llm_telemetry = []
+
+
+async def _record_completion(call, response):
+    try:
+        await call.complete(response)
+    except Exception:
+        # A successful provider response remains usable if local accounting fails.
+        # Do not remove outbox events: already-enqueued writes must remain retryable.
+        logger.exception("Could not record completion usage for call %s", call.id)
 
 
 def estimate_request_tokens(prompt: str, json_mode: bool = False) -> int:
@@ -78,6 +89,7 @@ def _completion_request_kwargs(
         kwargs["max_completion_tokens" if reasoning_model else "max_tokens"] = max_tokens
     if stream:
         kwargs["stream"] = True
+        kwargs["stream_options"] = {"include_usage": True}
     return kwargs
 
 
@@ -119,16 +131,19 @@ class LLMClient:
         kwargs = _completion_request_kwargs(model, prompt, json_mode, estimated_output)
         
         await token_limiter.wait_and_deduct(estimated_tokens)
-            
+        provider = "openai" if client is self.openai_client else "gemini"
+        call = await UsageCall.start(provider, model)
         try:
             raw_response = await client.chat.completions.with_raw_response.create(**kwargs)
             headers = raw_response.headers
             await token_limiter.update_from_headers(headers)
-        except Exception:
+        except Exception as error:
+            await call.reject_if_unbilled(error)
             await token_limiter.refund(estimated_tokens)
             raise
             
         parsed = raw_response.parse()
+        await _record_completion(call, parsed)
         choice = parsed.choices[0]
         content = choice.message.content or ""
         finish_reason = getattr(choice, 'finish_reason', 'unknown')
@@ -283,101 +298,90 @@ class LLMClient:
             cache.set(cache_key, content)
             return content
 
+    async def _open_usage_stream(self, client, provider, model, prompt):
+        # Start has its own short SQLite budget; it never waits for Neo4j.
+        # The first-token timeout below measures only the provider attempt.
+        call = await UsageCall.start(provider, model)
+
+        async def open_and_read():
+            stream = await client.chat.completions.create(
+                **_completion_request_kwargs(model, prompt, json_mode=False, stream=True)
+            )
+            try:
+                return stream, await anext(stream)
+            except BaseException:
+                await self._close_stream(stream)
+                raise
+
+        try:
+            stream, first = await asyncio.wait_for(open_and_read(), timeout=settings.STREAM_FIRST_TOKEN_TIMEOUT)
+        except Exception as error:
+            await call.reject_if_unbilled(error)
+            raise
+        return stream, first, call
+
+    @staticmethod
+    async def _close_stream(stream):
+        close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+        if close is not None:
+            try:
+                await close()
+            except Exception:
+                logger.warning("Could not close provider stream", exc_info=True)
+
+    async def _stream_tokens(self, stream, first, call):
+        chunk = first
+        try:
+            while True:
+                if getattr(chunk, "usage", None) is not None:
+                    await _record_completion(call, chunk)
+                if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
+                    yield chunk.choices[0].delta.content
+                try:
+                    chunk = await anext(stream)
+                except StopAsyncIteration:
+                    break
+        finally:
+            await self._close_stream(stream)
+
     async def generate_stream(self, prompt: str, priority: bool = True) -> AsyncGenerator[str, None]:
         from app.core.rate_limiter import token_limiter
-        estimated_output = 600
-        estimated_tokens = (len(prompt) // 4) + estimated_output
-        await token_limiter.wait_and_deduct(estimated_tokens, priority=priority)
-        
-        # Khởi tạo luồng OpenAI chính.
-        # Fallback chỉ thực hiện trước token đầu tiên (Timeout 8s)
+        await token_limiter.wait_and_deduct(len(prompt) // 4 + 600, priority=priority)
+
         try:
-            async def open_stream_and_read_first_chunk():
-                stream = await self.openai_client.chat.completions.create(
-                    **_completion_request_kwargs(
-                        settings.MODEL_MAIN, prompt, json_mode=False, stream=True
-                    )
-                )
-                return stream, await stream.__anext__()
-
-            stream, first_chunk = await asyncio.wait_for(
-                open_stream_and_read_first_chunk(),
-                timeout=settings.STREAM_FIRST_TOKEN_TIMEOUT
+            stream, first, call = await self._open_usage_stream(
+                self.openai_client, "openai", settings.MODEL_MAIN, prompt
             )
-        except (asyncio.TimeoutError, Exception) as e:
-            if isinstance(e, StopAsyncIteration):
-                return
-            logger.warning(f"OpenAI stream failed before first token: {e}.")
-
+        except StopAsyncIteration:
+            return
+        except Exception as error:
+            logger.warning("OpenAI stream failed before first token: %s", error)
             if not self.gemini_clients:
-                logger.error(
-                    "Gemini stream fallback bị bỏ qua vì chưa cấu hình Gemini API key."
-                )
-                yield (
-                    "\n\n[ERROR: LLM không khả dụng — lỗi từ "
-                    f"{settings.MODEL_MAIN}: {str(e)}. "
-                    "Gemini API key chưa được cấu hình nên không có fallback.]"
-                )
+                yield f"\n\n[ERROR: LLM không khả dụng — lỗi từ {settings.MODEL_MAIN}: {error}. Gemini API key chưa được cấu hình nên không có fallback.]"
                 return
-
-            gemini_stream = None
-            first_gemini_chunk = None
             gemini_errors = []
-            for key_index, gemini_client in enumerate(self.gemini_clients, start=1):
+            for key_index, client in enumerate(self.gemini_clients, start=1):
                 try:
-                    async def open_gemini_stream_and_read_first_chunk():
-                        gemini_stream = await gemini_client.chat.completions.create(
-                            **_completion_request_kwargs(
-                                settings.MODEL_FALLBACK, prompt, json_mode=False, stream=True
-                            )
-                        )
-                        return gemini_stream, await gemini_stream.__anext__()
-
-                    gemini_stream, first_gemini_chunk = await asyncio.wait_for(
-                        open_gemini_stream_and_read_first_chunk(),
-                        timeout=settings.STREAM_FIRST_TOKEN_TIMEOUT
+                    stream, first, call = await self._open_usage_stream(
+                        client, "gemini", settings.MODEL_FALLBACK, prompt
                     )
                     break
                 except StopAsyncIteration:
                     return
-                except Exception as gemini_error:
-                    gemini_errors.append(gemini_error)
-                    logger.warning(
-                        "Gemini stream fallback key %d/%d failed: %s",
-                        key_index,
-                        len(self.gemini_clients),
-                        gemini_error,
-                    )
-
-            if gemini_stream is None:
+                except Exception as error:
+                    gemini_errors.append(str(error))
+                    logger.warning("Gemini stream fallback key %d/%d failed: %s", key_index, len(self.gemini_clients), error)
+            else:
                 logger.error("All Gemini stream fallback keys failed.")
-                yield f"\n\n[ERROR: Stream interrupted - {'; '.join(map(str, gemini_errors))}]"
+                yield f"\n\n[ERROR: Stream interrupted - {'; '.join(gemini_errors)}]"
                 return
-            try:
-                if (
-                    first_gemini_chunk.choices
-                    and first_gemini_chunk.choices[0].delta
-                    and first_gemini_chunk.choices[0].delta.content
-                ):
-                    yield first_gemini_chunk.choices[0].delta.content
-                async for chunk in gemini_stream:
-                    if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                        yield chunk.choices[0].delta.content
-            except Exception as gemini_error:
-                logger.error(f"Gemini stream interrupted mid-stream: {gemini_error}")
-                yield f"\n\n[ERROR: Stream interrupted - {str(gemini_error)}]"
-            return
 
-        # Nếu đã có token đầu thì tiếp tục stream, nếu lỗi giữa chừng thì báo lỗi chứ không fallback
         try:
-            if first_chunk.choices and first_chunk.choices[0].delta and first_chunk.choices[0].delta.content:
-                yield first_chunk.choices[0].delta.content
-                
-            async for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                    yield chunk.choices[0].delta.content
-        except Exception as e:
-            logger.error(f"OpenAI stream interrupted mid-stream: {e}")
-            yield f"\n\n[ERROR: Stream interrupted - {str(e)}]"
-                
+            async with aclosing(self._stream_tokens(stream, first, call)) as tokens:
+                async for token in tokens:
+                    yield token
+        except Exception as error:
+            logger.error("%s stream interrupted mid-stream: %s", call.provider, error)
+            yield f"\n\n[ERROR: Stream interrupted - {error}]"
+
 llm_client = LLMClient()
