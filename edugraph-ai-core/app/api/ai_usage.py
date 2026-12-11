@@ -19,23 +19,60 @@ UsageFeature = Literal["chat", "document_ingestion", "document_review", "learnin
 # A missing price or missing provider usage contributes to unknownCalls.
 MEASURES = """
     sum(u.cost_nanos) AS cost, count(u) AS calls,
-    count(u) - count(u.cost_nanos) AS unknown
+    count(u) - count(u.cost_nanos) AS unknown,
+    sum(u.input_tokens) AS input, sum(u.cached_input_tokens) AS cached,
+    sum(u.output_tokens) AS output,
+    sum(CASE WHEN u.input_tokens IS NULL OR u.cached_input_tokens IS NULL
+        OR u.output_tokens IS NULL THEN 1 ELSE 0 END) AS unknown_tokens,
+    sum(input_cost) AS input_cost, sum(cached_cost) AS cached_cost,
+    sum(output_cost) AS output_cost,
+    count(u) - count(output_cost) AS unknown_breakdown
+"""
+# Existing records retain the prices used at call time. Recover their breakdown
+# from those prices, never from today's configured prices, without a data migration.
+ENRICH = """
+    WITH u, CASE WHEN u.cost_nanos IS NOT NULL AND size(u.rates_usd_per_million) = 3
+        AND u.input_tokens IS NOT NULL AND u.cached_input_tokens IS NOT NULL
+        AND u.output_tokens IS NOT NULL
+        THEN (u.input_tokens - u.cached_input_tokens) * toFloat(u.rates_usd_per_million[0]) * 1000
+        END AS legacy_input,
+        CASE WHEN u.cost_nanos IS NOT NULL AND size(u.rates_usd_per_million) = 3
+        AND u.input_tokens IS NOT NULL AND u.cached_input_tokens IS NOT NULL
+        AND u.output_tokens IS NOT NULL
+        THEN u.cached_input_tokens * toFloat(u.rates_usd_per_million[1]) * 1000
+        END AS legacy_cached
+    WITH u,
+        coalesce(u.input_cost_nanos, toInteger(round(legacy_input, 0, 'HALF_UP'))) AS input_cost,
+        coalesce(u.cached_input_cost_nanos,
+            toInteger(round(legacy_input + legacy_cached, 0, 'HALF_UP'))
+            - toInteger(round(legacy_input, 0, 'HALF_UP'))) AS cached_cost,
+        coalesce(u.output_cost_nanos, u.cost_nanos
+            - toInteger(round(legacy_input + legacy_cached, 0, 'HALF_UP'))) AS output_cost
 """
 BY_DATE = """
     MATCH (u:AiUsage)
     WHERE u.day >= $start AND u.day <= $end AND u.status <> 'rejected'
     AND ($feature IS NULL OR coalesce(u.feature, 'unknown') = $feature)
 """
-DAILY = BY_DATE + " RETURN u.day AS day, " + MEASURES
-ACCOUNTS = BY_DATE + """
+DAILY = BY_DATE + ENRICH + " RETURN u.day AS day, " + MEASURES
+ACCOUNTS = BY_DATE + ENRICH + """
     RETURN u.user_id AS userId, coalesce(u.feature, 'unknown') AS feature, """ + MEASURES + """
     ORDER BY cost DESC, calls DESC, userId, feature
     SKIP $offset LIMIT $limit
 """
 SESSIONS = BY_DATE + """
     AND u.session_id IS NOT NULL AND ($user IS NULL OR u.user_id = $user)
+""" + ENRICH + """
     RETURN u.session_id AS sessionId, u.user_id AS userId, """ + MEASURES + """
     ORDER BY cost DESC, calls DESC, sessionId, userId
+    SKIP $offset LIMIT $limit
+"""
+DOCUMENTS = BY_DATE + """
+    AND u.feature IN ['document_ingestion', 'document_review']
+    AND ($user IS NULL OR u.user_id = $user)
+""" + ENRICH + """
+    RETURN u.document_id AS documentId, u.user_id AS userId, """ + MEASURES + """
+    ORDER BY cost DESC, calls DESC, documentId, userId
     SKIP $offset LIMIT $limit
 """
 
@@ -71,16 +108,38 @@ def comparison_ranges(end: date, period: Period):
     return (current_start, end), (previous_start, previous_end)
 
 
-def summarize(cost=0, calls=0, unknown=0):
-    return {"costUsd": cost / USD_NANOS, "calls": calls, "unknownCalls": unknown}
+METRICS = ("input", "cached", "output", "unknown_tokens", "input_cost", "cached_cost", "output_cost", "unknown_breakdown")
+
+
+def summarize(cost=0, calls=0, unknown=0, **metrics):
+    return {
+        "costUsd": cost / USD_NANOS, "calls": calls, "unknownCalls": unknown,
+        "tokens": {
+            "input": metrics.get("input", 0), "cachedInput": metrics.get("cached", 0),
+            "output": metrics.get("output", 0),
+            "total": metrics.get("input", 0) + metrics.get("output", 0),
+            "unknownCalls": metrics.get("unknown_tokens", 0),
+        },
+        "costs": {
+            "inputUsd": metrics.get("input_cost", 0) / USD_NANOS,
+            "cachedInputUsd": metrics.get("cached_cost", 0) / USD_NANOS,
+            "outputUsd": metrics.get("output_cost", 0) / USD_NANOS,
+            "unknownCalls": metrics.get("unknown_breakdown", 0),
+        },
+    }
+
+
+def aggregate(rows):
+    return summarize(
+        sum(row["cost"] for row in rows), sum(row["calls"] for row in rows),
+        sum(row["unknown"] for row in rows),
+        **{key: sum(row.get(key, 0) or 0 for row in rows) for key in METRICS},
+    )
 
 
 def totals(daily, start: date, end: date):
     rows = [row for day, row in daily.items() if start <= day <= end]
-    return summarize(
-        sum(row["cost"] for row in rows), sum(row["calls"] for row in rows),
-        sum(row["unknown"] for row in rows),
-    )
+    return aggregate(rows)
 
 
 def series(daily, start: date, end: date, grain: Grain):
@@ -88,14 +147,12 @@ def series(daily, start: date, end: date, grain: Grain):
     day = start
     while day <= end:
         key = period_start(day, grain)
-        aggregate = buckets.setdefault(key, [0, 0, 0])
+        bucket_rows = buckets.setdefault(key, [])
         if row := daily.get(day):
-            aggregate[0] += row["cost"]
-            aggregate[1] += row["calls"]
-            aggregate[2] += row["unknown"]
+            bucket_rows.append(row)
         day += DAY
     return [
-        {"from": max(start, key), "to": min(end, shift_period(key, grain, 1) - DAY), **summarize(*values)}
+        {"from": max(start, key), "to": min(end, shift_period(key, grain, 1) - DAY), **aggregate(values)}
         for key, values in buckets.items()
     ]
 
@@ -103,15 +160,15 @@ def series(daily, start: date, end: date, grain: Grain):
 def grouped_page(rows):
     return {
         "items": [
-            {**{key: row[key] for key in ("userId", "sessionId", "feature") if key in row},
-             **summarize(row["cost"], row["calls"], row["unknown"])}
+            {**{key: row[key] for key in ("userId", "sessionId", "documentId", "feature") if key in row},
+             **aggregate([row])}
             for row in rows[:PAGE_SIZE]
         ],
         "hasMore": len(rows) > PAGE_SIZE,
     }
 
 
-async def _report_rows(tx, ranges, start, end, account_page, session_page, session_user, feature):
+async def _report_rows(tx, ranges, start, end, account_page, session_page, session_user, feature, document_page=0, document_user=None):
     async def query(statement, lower, upper, **kwargs):
         result = await tx.run(statement, start=lower.isoformat(), end=upper.isoformat(), feature=feature, **kwargs)
         return await result.data()
@@ -126,7 +183,8 @@ async def _report_rows(tx, ranges, start, end, account_page, session_page, sessi
             daily[date.fromisoformat(row["day"])] = row
     accounts = await query(ACCOUNTS, start, end, offset=account_page * PAGE_SIZE, limit=PAGE_SIZE + 1)
     sessions = await query(SESSIONS, start, end, offset=session_page * PAGE_SIZE, limit=PAGE_SIZE + 1, user=session_user)
-    return daily, accounts, sessions
+    documents = await query(DOCUMENTS, start, end, offset=document_page * PAGE_SIZE, limit=PAGE_SIZE + 1, user=document_user)
+    return daily, accounts, sessions, documents
 
 
 @router.get("/internal/ai-usage")
@@ -140,6 +198,8 @@ async def ai_usage_report(
     sessions_page: Annotated[int, Query(ge=0, le=100000)] = 0,
     session_user: Annotated[str | None, Query(pattern=r"^[0-9]{1,19}$")] = None,
     feature: UsageFeature | None = None,
+    documents_page: Annotated[int, Query(ge=0, le=100000)] = 0,
+    document_user: Annotated[str | None, Query(pattern=r"^[0-9]{1,19}$")] = None,
 ):
     verify_internal_key(x_internal_key)
     today = datetime.now(REPORT_ZONE).date()
@@ -152,8 +212,8 @@ async def ai_usage_report(
     current, previous = comparison_ranges(end, compare)
     ranges = {(start, end), (month, today), current, previous}
     async with neo4j_client.driver.session() as db:
-        daily, accounts, sessions = await db.execute_read(
-            _report_rows, ranges, start, end, accounts_page, sessions_page, session_user, feature,
+        daily, accounts, sessions, documents = await db.execute_read(
+            _report_rows, ranges, start, end, accounts_page, sessions_page, session_user, feature, documents_page, document_user,
         )
     return {
         "start": start, "end": end, "asOf": today,
@@ -163,4 +223,5 @@ async def ai_usage_report(
         "current": {"from": current[0], "to": current[1], **totals(daily, *current)},
         "previous": {"from": previous[0], "to": previous[1], **totals(daily, *previous)},
         "accounts": grouped_page(accounts), "sessions": grouped_page(sessions),
+        "documents": grouped_page(documents),
     }

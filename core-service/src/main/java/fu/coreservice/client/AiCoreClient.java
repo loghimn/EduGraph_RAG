@@ -112,7 +112,7 @@ public class AiCoreClient {
     }
 
     public AdminAiUsageResponse getAiUsage(LocalDate start, LocalDate end, String grain, String compare,
-                                           int accountsPage, int sessionsPage, Long sessionUser, String feature) {
+                                           int accountsPage, int sessionsPage, Long sessionUser, String feature, int documentsPage, Long documentUser) {
         try {
             return restClient.get()
                     .uri(uri -> uri.path("/internal/ai-usage")
@@ -122,6 +122,8 @@ public class AiCoreClient {
                             .queryParam("compare", compare)
                             .queryParam("accounts_page", accountsPage)
                             .queryParam("sessions_page", sessionsPage)
+                            .queryParam("documents_page", documentsPage)
+                            .queryParamIfPresent("document_user", Optional.ofNullable(documentUser))
                             .queryParamIfPresent("session_user", Optional.ofNullable(sessionUser))
                             .queryParamIfPresent("feature", Optional.ofNullable(feature))
                             .build())

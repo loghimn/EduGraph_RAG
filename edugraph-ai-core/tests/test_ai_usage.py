@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,16 +13,108 @@ from app.core import ai_usage
 from app.core.llm import LLMClient
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feature", ["document_ingestion", "document_review"])
+async def test_document_routes_keep_document_identity_in_background_usage(monkeypatch, feature):
+    from app.api import ingest as routes
+    from app.core.document_tasks import DocumentTasks
+    from app.schemas.ingest import IngestRequest, UpdateDraftRequest
+
+    registry = DocumentTasks()
+    release = asyncio.Event()
+    write = AsyncMock()
+    monkeypatch.setattr(ai_usage, "_write", write)
+
+    async def work():
+        await release.wait()
+        call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+        await call.complete(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2)))
+
+    async def ingest(req):
+        registry.start(req.document_id, work)
+        return {"status": "processing"}
+
+    async def review(doc_id, *args):
+        registry.start(doc_id, work)
+        return {"status": "processing"}
+
+    monkeypatch.setattr(routes.service, "ingest_document", ingest)
+    monkeypatch.setattr(routes.document_review, "update_draft", review)
+    for doc_id in ("101", "102"):
+        if feature == "document_ingestion":
+            await routes.ingest_document(IngestRequest(document_id=doc_id, course_id="26", user_id="4"),
+                                         ai_usage.settings.INTERNAL_API_KEY)
+        else:
+            await routes.update_document_draft(doc_id, UpdateDraftRequest(review_id="review-1"),
+                                               "26", "4", ai_usage.settings.INTERNAL_API_KEY)
+    assert ai_usage.actor.get().document_id is None
+    release.set()
+    await asyncio.gather(*list(registry.tasks.values()))
+    fields = [entry.kwargs["fields"] for entry in write.await_args_list]
+    assert {item["document_id"] for item in fields} == {"101", "102"}
+    assert all(item["feature"] == feature and item["user_id"] == "4" for item in fields)
+    assert len([item for item in fields if item["status"] == "priced"]) == 2
+
+
 def test_prices_cached_input_and_output_including_reasoning():
     usage = SimpleNamespace(
         prompt_tokens=1_000, completion_tokens=300,
         prompt_tokens_details=SimpleNamespace(cached_tokens=200),
         completion_tokens_details=SimpleNamespace(reasoning_tokens=120),
     )
-    assert ai_usage.usage_values("openai", "gpt-5.4-mini-2026-03-17", usage)["cost_nanos"] == 1_965_000
+    values = ai_usage.usage_values("openai", "gpt-5.4-mini-2026-03-17", usage)
+    assert values["cost_nanos"] == 1_965_000
+    assert (values["input_cost_nanos"], values["cached_input_cost_nanos"], values["output_cost_nanos"]) == (600_000, 15_000, 1_350_000)
     assert ai_usage.usage_values("gemini", "gemini-2.5-flash", usage)["cost_nanos"] == 996_000
     assert ai_usage.usage_values("openai", "unknown-model", usage)["cost_nanos"] is None
     assert ai_usage.usage_values("openai", "gpt-5.4-mini", None)["cost_nanos"] is None
+
+
+def test_known_tokens_remain_available_when_the_model_price_is_unknown():
+    usage = SimpleNamespace(prompt_tokens=100, completion_tokens=20,
+                            prompt_tokens_details=SimpleNamespace(cached_tokens=40))
+    values = ai_usage.usage_values("openai", "unknown-model", usage)
+    assert (values["input_tokens"], values["cached_input_tokens"], values["output_tokens"]) == (100, 40, 20)
+    assert all(values[key] is None for key in (
+        "cost_nanos", "input_cost_nanos", "cached_input_cost_nanos", "output_cost_nanos",
+    ))
+
+
+def test_fractional_nano_prices_keep_nonnegative_components_equal_to_the_total(monkeypatch):
+    from decimal import Decimal
+    monkeypatch.setattr(ai_usage.settings, "AI_USAGE_PRICES", {
+        "openai:test": (Decimal("0.0005"), Decimal("0.0005"), Decimal("0.0005")),
+    })
+    usage = SimpleNamespace(prompt_tokens=2, completion_tokens=0,
+                            prompt_tokens_details=SimpleNamespace(cached_tokens=1))
+    values = ai_usage.usage_values("openai", "test", usage)
+    parts = [values[key] for key in ("input_cost_nanos", "cached_input_cost_nanos", "output_cost_nanos")]
+    assert values["cost_nanos"] == 1
+    assert min(parts) >= 0
+    assert sum(parts) == values["cost_nanos"]
+
+
+def test_report_aggregates_tokens_without_double_counting_cache_and_preserves_unknowns():
+    first, last = date(2026, 1, 1), date(2026, 1, 2)
+    priced = {"cost": 1_965_000, "calls": 1, "unknown": 0,
+              "input": 1000, "cached": 200, "output": 300,
+              "input_cost": 600_000, "cached_cost": 15_000, "output_cost": 1_350_000,
+              "unknown_tokens": 0, "unknown_breakdown": 0}
+    missing = {"cost": 0, "calls": 1, "unknown": 1,
+               "input": None, "cached": None, "output": None,
+               "unknown_tokens": 1, "unknown_breakdown": 1}
+    total = reports.totals({first: priced, last: missing}, first, last)
+    assert total["tokens"] == {"input": 1000, "cachedInput": 200, "output": 300, "total": 1300, "unknownCalls": 1}
+    assert total["costs"] == {"inputUsd": 0.0006, "cachedInputUsd": 0.000015, "outputUsd": 0.00135, "unknownCalls": 1}
+    assert total["costUsd"] == pytest.approx(sum(total["costs"][key] for key in ("inputUsd", "cachedInputUsd", "outputUsd")))
+    bucket = reports.series({first: priced, last: missing}, first, last, "month")[0]
+    assert bucket["tokens"] == total["tokens"]
+    assert bucket["costs"] == total["costs"]
+    page = reports.grouped_page([{**priced, "userId": "12", "sessionId": "18"}])
+    assert page["items"][0]["tokens"]["total"] == 1300
+    assert page["items"][0]["costs"]["cachedInputUsd"] == 0.000015
+    assert reports.aggregate([])["tokens"]["total"] == 0
+    assert reports.aggregate([])["costs"]["unknownCalls"] == 0
 
 
 @pytest.mark.parametrize(("end", "period", "expected"), [
@@ -65,6 +158,11 @@ async def test_stream_records_final_usage_and_attributes_each_call(monkeypatch):
     assert opened["id"] == completed["id"]
     assert opened["fields"]["status"] == "unknown"
     assert completed["fields"]["cost_nanos"] == 28_500
+    assert completed["fields"]["input_tokens"] == 20
+    assert completed["fields"]["cached_input_tokens"] == 0
+    assert completed["fields"]["output_tokens"] == 3
+    assert completed["fields"]["input_cost_nanos"] == 15_000
+    assert completed["fields"]["output_cost_nanos"] == 13_500
     assert completed["fields"]["session_id"] == "123"
     assert completed["fields"]["user_id"] == "12"
 
@@ -111,6 +209,7 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
             {"cost": 0, "calls": 1, "unknown": 1, "userId": "12", "feature": "document_ingestion"},
         ],
         [{"cost": 2_000_000, "calls": 2, "unknown": 1, "userId": "12", "sessionId": "18"}],
+        [{"cost": 2_000_000, "calls": 2, "unknown": 1, "userId": "12", "documentId": "101"}],
     ))
 
     @asynccontextmanager
@@ -122,7 +221,7 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
     app.include_router(reports.router)
     response = TestClient(app).get(
         "/internal/ai-usage?start=2026-10-01&end=2026-10-03&grain=week&compare=quarter"
-        "&accounts_page=1&sessions_page=2&session_user=12",
+        "&accounts_page=1&sessions_page=2&session_user=12&documents_page=3&document_user=13",
         headers={"X-Internal-Key": ai_usage.settings.INTERNAL_API_KEY},
     )
     assert response.status_code == 200
@@ -131,7 +230,7 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
     assert report["month"]["costUsd"] == 0.007
     assert report["selected"]["costUsd"] == 0.002
     assert report["series"] == [{
-        "from": "2026-10-01", "to": "2026-10-03", "costUsd": 0.002, "calls": 2, "unknownCalls": 1,
+        "from": "2026-10-01", "to": "2026-10-03", **reports.summarize(2_000_000, 2, 1),
     }]
     assert report["previous"]["to"] == "2026-07-03"
     assert report["accounts"]["items"][0]["userId"] == "12"
@@ -139,18 +238,25 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
         ("chat", 0.002), ("document_ingestion", 0),
     ]
     assert report["sessions"]["items"][0]["sessionId"] == "18"
-    assert rows.await_args.args[-4:] == (1, 2, "12", None)
+    assert report["documents"]["items"][0]["documentId"] == "101"
+    assert rows.await_args.args[-6:] == (1, 2, "12", None, 3, "13")
 
 
 @pytest.mark.asyncio
 async def test_task_filter_applies_to_totals_and_both_paginated_tables():
     tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=[]))))
     first, last = date(2026, 1, 1), date(2026, 1, 15)
-    await reports._report_rows(tx, {(first, last)}, first, last, 1, 2, "12", "chat")
+    await reports._report_rows(tx, {(first, last)}, first, last, 1, 2, "12", "chat", 3, "13")
 
-    daily, accounts, sessions = tx.run.await_args_list
-    assert all(query.kwargs["feature"] == "chat" for query in (daily, accounts, sessions))
-    assert all("$feature" in query.args[0] for query in (daily, accounts, sessions))
+    daily, accounts, sessions, documents = tx.run.await_args_list
+    assert all(query.kwargs["feature"] == "chat" for query in (daily, accounts, sessions, documents))
+    assert all("$feature" in query.args[0] for query in (daily, accounts, sessions, documents))
     assert accounts.kwargs["offset"] == 20
     assert sessions.kwargs["offset"] == 40
     assert sessions.kwargs["user"] == "12"
+    assert documents.kwargs["offset"] == 60
+    assert documents.kwargs["user"] == "13"
+    assert "$user IS NULL OR u.user_id = $user" in documents.args[0]
+    assert "user" not in accounts.kwargs and "user" not in daily.kwargs
+    assert "u.document_id AS documentId" in documents.args[0]
+    assert "u.feature IN ['document_ingestion', 'document_review']" in documents.args[0]

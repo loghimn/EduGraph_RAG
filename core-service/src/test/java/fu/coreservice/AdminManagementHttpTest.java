@@ -37,6 +37,7 @@ class AdminManagementHttpTest {
     @Autowired WebApplicationContext context;
     @Autowired UserRepository users;
     @Autowired UserSessionRepository sessions;
+    @Autowired ChatSessionRepository chatSessions;
     @Autowired CourseRepository courses;
     @Autowired DocumentRepository documents;
     @Autowired ActivityLogRepository logs;
@@ -89,20 +90,44 @@ class AdminManagementHttpTest {
         var studentToken = login(student.getEmail()).path("accessToken").asText();
         var date = LocalDate.of(2026, 1, 15);
         var cost = new BigDecimal("0.001965");
-        var totals = new AdminAiUsageResponse.Totals(cost, 2, 1);
-        var row = new AdminAiUsageResponse.Row(student.getUserId().toString(), null, "18", "chat", cost, 2, 1);
+        var tokens = new AdminAiUsageResponse.Tokens(1000, 200, 300, 1300, 1);
+        var costs = new AdminAiUsageResponse.Costs(new BigDecimal("0.0006"), new BigDecimal("0.000015"),
+                new BigDecimal("0.00135"), 1);
+        var totals = new AdminAiUsageResponse.Totals(cost, 2, 1, tokens, costs);
+        var chatSession = chatSessions.saveAndFlush(ChatSession.builder().learner(student).title("Session management overview").build());
+        var row = new AdminAiUsageResponse.Row(student.getUserId().toString(), null, chatSession.getSessionId().toString(), "chat", cost, 2, 1, tokens, costs, null, null, null);
         var page = new AdminAiUsageResponse.Page(List.of(row), false);
-        when(ai.getAiUsage(date, date, "day", "month", 0, 0, null, "chat")).thenReturn(
-                new AdminAiUsageResponse(date, date, date, totals, totals, totals, List.of(), null, null, page, page));
+        var document = documents.saveAndFlush(Document.builder().fileName("Algorithms.pdf")
+                .docStatus(UploadStatus.COMPLETED).user(student).build());
+        var docRow = new AdminAiUsageResponse.Row(student.getUserId().toString(), null, null, null,
+                cost, 2, 1, tokens, costs, document.getDocumentId().toString(), null, null);
+        var docPage = new AdminAiUsageResponse.Page(List.of(docRow), true);
+        when(ai.getAiUsage(date, date, "day", "month", 0, 0, null, "chat", 3, student.getUserId())).thenReturn(
+                new AdminAiUsageResponse(date, date, date, totals, totals, totals, List.of(), null, null, page, page, docPage));
         String path = "/api/admin/ai-usage";
         send(get(path), null, null, 401);
         send(get(path), studentToken, null, 403);
         var report = send(get(path).param("start", date.toString()).param("end", date.toString())
-                .param("feature", "chat"), token, null, 200).path("data");
+                .param("feature", "chat").param("documentsPage", "3").param("documentUser", student.getUserId().toString()), token, null, 200).path("data");
         assertThat(report.path("start").asText()).isEqualTo("2026-01-15");
         assertThat(report.path("accounts").path("items").get(0).path("username").asText()).isEqualTo(student.getUsername());
         assertThat(report.path("accounts").path("items").get(0).path("feature").asText()).isEqualTo("chat");
-        assertThat(report.path("sessions").path("items").get(0).path("sessionId").asText()).isEqualTo("18");
+        assertThat(report.path("sessions").path("items").get(0).path("sessionId").asText()).isEqualTo(chatSession.getSessionId().toString());
+        assertThat(report.path("sessions").path("items").get(0).path("sessionTitle").asText()).isEqualTo("Session management overview");
+        var docItem = report.path("documents").path("items").get(0);
+        assertThat(docItem.path("documentId").asText()).isEqualTo(document.getDocumentId().toString());
+        assertThat(docItem.path("documentName").asText()).isEqualTo("Algorithms.pdf");
+        assertThat(docItem.path("username").asText()).isEqualTo(student.getUsername());
+        assertThat(report.path("documents").path("hasMore").asBoolean()).isTrue();
+        for (var item : List.of(report.path("selected"), report.path("accounts").path("items").get(0),
+                report.path("sessions").path("items").get(0), docItem)) {
+            assertThat(item.path("tokens").path("total").asLong()).isEqualTo(1300);
+            assertThat(item.path("tokens").path("cachedInput").asLong()).isEqualTo(200);
+            assertThat(item.path("tokens").path("unknownCalls").asLong()).isEqualTo(1);
+            assertThat(item.path("costs").path("inputUsd").decimalValue()).isEqualByComparingTo("0.0006");
+            assertThat(item.path("costs").path("cachedInputUsd").decimalValue()).isEqualByComparingTo("0.000015");
+            assertThat(item.path("costs").path("outputUsd").decimalValue()).isEqualByComparingTo("0.00135");
+        }
     }
     @Test void createInstructorUsesPendingApprovalAndExistingReviewFlow() throws Exception {
         String email = UUID.randomUUID() + "@example.invalid";
@@ -166,9 +191,12 @@ class AdminManagementHttpTest {
         Course course = courses.saveAndFlush(Course.builder().user(teacher).courseName("Course").description("test").domain("CS").language("vi").notebook(false).build());
         courses.saveAndFlush(Course.builder().user(teacher).courseName("Notebook").description("test").domain("CS").language("vi").notebook(true).build());
         documents.saveAndFlush(Document.builder().course(course).user(teacher).docStatus(UploadStatus.FAILED).fileName("test.pdf").build());
+        documents.saveAndFlush(Document.builder().course(course).user(teacher).docStatus(UploadStatus.CANCELLED).fileName("cancelled.pdf").build());
         var after = send(get("/api/admin/dashboard"), token, null, 200).path("data");
         assertThat(after.path("totalUsers").asLong()).isEqualTo(before.path("totalUsers").asLong() + 1);
-        for (String field : List.of("instructors", "courses", "notebooks", "documents", "failedDocuments")) assertThat(after.path(field).asLong()).isEqualTo(before.path(field).asLong() + 1);
+        for (String field : List.of("instructors", "courses", "notebooks", "failedDocuments", "cancelledDocuments")) assertThat(after.path(field).asLong()).isEqualTo(before.path(field).asLong() + 1);
+        assertThat(after.path("documents").asLong()).isEqualTo(before.path("documents").asLong() + 2);
+        assertThat(after.path("completedDocuments").asLong()).isEqualTo(before.path("completedDocuments").asLong());
         assertThat(after.path("students").asLong() + after.path("instructors").asLong() + after.path("admins").asLong()).isEqualTo(after.path("totalUsers").asLong());
     }
     @Test void concurrentAdminsCannotDisableEachOtherAtTheSameTime() throws Exception {

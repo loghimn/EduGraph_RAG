@@ -84,7 +84,7 @@ class AiCoreClientTest {
         var start = LocalDate.of(2026, 1, 1);
         var end = LocalDate.of(2026, 1, 15);
         server.expect(requestTo("http://localhost:8082/internal/ai-usage?start=2026-01-01&end=2026-01-15"
-                        + "&grain=week&compare=quarter&accounts_page=1&sessions_page=2&session_user=15&feature=chat"))
+                        + "&grain=week&compare=quarter&accounts_page=1&sessions_page=2&documents_page=3&document_user=16&session_user=15&feature=chat"))
                 .andExpect(method(HttpMethod.GET))
                 .andExpect(header("X-Internal-Key", "test-key"))
                 .andRespond(withSuccess("""
@@ -94,14 +94,18 @@ class AiCoreClientTest {
                          "accounts":{"items":[{"userId":"15","feature":"chat","costUsd":0.002,"calls":3,
                                                "unknownCalls":1}],"hasMore":false},
                          "sessions":{"items":[{"userId":"15","sessionId":"18","costUsd":0.002,
-                                              "calls":3,"unknownCalls":1}],"hasMore":false}}
+                                              "calls":3,"unknownCalls":1}],"hasMore":false},
+                         "documents":{"items":[{"userId":"15","documentId":"101","costUsd":0.002,
+                                               "calls":3,"unknownCalls":1}],"hasMore":true}}
                         """, MediaType.APPLICATION_JSON));
-        var report = client.getAiUsage(start, end, "week", "quarter", 1, 2, 15L, "chat");
+        var report = client.getAiUsage(start, end, "week", "quarter", 1, 2, 15L, "chat", 3, 16L);
         assertThat(report.start()).isEqualTo(start);
         assertThat(report.today().costUsd()).isEqualByComparingTo("0.000001485");
         assertThat(report.series().getFirst().to()).isEqualTo(LocalDate.of(2026, 1, 4));
         assertThat(report.accounts().items().getFirst().feature()).isEqualTo("chat");
         assertThat(report.sessions().items().getFirst().unknownCalls()).isEqualTo(1);
+        assertThat(report.documents().items().getFirst().documentId()).isEqualTo("101");
+        assertThat(report.documents().hasMore()).isTrue();
         server.verify();
     }
 

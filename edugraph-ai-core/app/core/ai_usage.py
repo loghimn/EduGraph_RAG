@@ -36,14 +36,16 @@ class UsageActor:
     user_id: str | None = None
     course_id: str | None = None
     session_id: str | None = None
+    document_id: str | None = None
 
 
 actor: ContextVar[UsageActor] = ContextVar("ai_usage_actor", default=UsageActor())
 
 
 @contextmanager
-def usage_actor(feature: str, user_id: str, course_id: str | None, session_id: str | None = None):
-    token = actor.set(UsageActor(feature, user_id, course_id, session_id))
+def usage_actor(feature: str, user_id: str, course_id: str | None, session_id: str | None = None,
+                *, document_id: str | None = None):
+    token = actor.set(UsageActor(feature, user_id, course_id, session_id, document_id))
     try:
         yield
     finally:
@@ -63,6 +65,7 @@ def usage_values(provider, model, usage, service_tier=None):
     if price is None and service_tier in (None, "default", "standard"):
         price = rates.get(key, rates.get(f"{provider}:{alias}"))
     cost = None
+    input_cost = cached_cost = output_cost = None
     if (
         price is not None and isinstance(prompt, int) and isinstance(output, int)
         and 0 <= cached <= prompt and output >= 0 and not getattr(details, "cache_write_tokens", 0)
@@ -70,9 +73,16 @@ def usage_values(provider, model, usage, service_tier=None):
         input_price, cached_price, output_price = price
         usd_nanos = ((prompt - cached) * input_price + cached * cached_price + output * output_price) * 1000
         cost = int(usd_nanos.to_integral_value(rounding=ROUND_HALF_UP))
+        input_cost = int(((prompt - cached) * input_price * 1000).to_integral_value(rounding=ROUND_HALF_UP))
+        input_and_cache = ((prompt - cached) * input_price + cached * cached_price) * 1000
+        cached_cost = int(input_and_cache.to_integral_value(rounding=ROUND_HALF_UP)) - input_cost
+        # Keep the components equal to the recorded total even for fractional nano-USD rates.
+        output_cost = cost - input_cost - cached_cost
     return {
         "model": model, "input_tokens": prompt, "cached_input_tokens": cached if prompt is not None else None,
         "output_tokens": output, "cost_nanos": cost, "service_tier": service_tier,
+        "input_cost_nanos": input_cost, "cached_input_cost_nanos": cached_cost,
+        "output_cost_nanos": output_cost,
         "rates_usd_per_million": [str(value) for value in price] if cost is not None else None,
     }
 
@@ -110,6 +120,7 @@ class UsageCall:
             "created_at": now, "day": now.astimezone(REPORT_ZONE).date().isoformat(),
             "provider": provider, "model": model, "feature": current.feature,
             "user_id": current.user_id, "course_id": current.course_id, "session_id": current.session_id,
+            "document_id": current.document_id,
             "status": "unknown",
         })
         await _write("MERGE (u:AiUsage {id: $id}) ON CREATE SET u += $fields", id=call.id, fields=call.fields)
