@@ -297,3 +297,64 @@ async def test_cancelled_waiter_does_not_cancel_shared_fetch(monkeypatch):
     assert len(calls) == 2
     assert reports._inflight == {}
     assert await reports.provider_report(day, day) is result
+
+
+@pytest.mark.asyncio
+async def test_stalled_outbox_comparison_keeps_successful_provider_report_within_budget(monkeypatch):
+    import threading
+    from app.api import openai_reports as routes
+
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    day = date(2026, 12, 10)
+    provider = {"source": "openai", "projectId": "proj_test", "totals": {"costUsd": Decimal("0.3")},
+                "series": [{"day": day.isoformat(), "costUsd": Decimal("0.3")}], "models": [], "costItems": []}
+
+    async def slow_success(*args):
+        await asyncio.sleep(0.15)
+        return provider
+
+    def stalled_check(lower, upper, *, timeout):
+        assert timeout == reports.OUTBOX_LOCK_TIMEOUT
+        assert lower == datetime(2026, 12, 10, tzinfo=UTC)
+        assert upper == datetime(2026, 12, 11, tzinfo=UTC)
+        started.set()
+        try:
+            assert release.wait(3), "test did not release outbox read"
+            return False
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(reports, "provider_report", slow_success)
+    monkeypatch.setattr(reports, "COMPARISON_TIMEOUT", 0.1)
+    monkeypatch.setattr(reports.usage_outbox, "has_pending", stalled_check)
+    session = SimpleNamespace(session=lambda: pytest.fail("comparison must not query Neo4j after timeout"))
+    monkeypatch.setattr(reports.neo4j_client, "driver", session)
+    try:
+        # Simulate a provider fetch using most of the route's overall budget.
+        # The optional comparison must not drain its stalled disk thread.
+        result = await asyncio.wait_for(routes.report(reports.settings.INTERNAL_API_KEY, day, day), 0.6)
+        assert started.is_set()
+        assert not release.is_set()
+        assert result == {**provider, "comparison": {
+            "status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None,
+        }}
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 1)
+    await asyncio.sleep(0)  # The abandoned read cannot resume the Neo4j comparison.
+
+
+@pytest.mark.asyncio
+async def test_sqlite_lock_wait_is_bounded_and_does_not_hide_provider_report(monkeypatch):
+    from app.core import usage_outbox
+
+    provider = {"source": "openai", "totals": {"costUsd": Decimal("0.3")}}
+    monkeypatch.setattr(reports, "provider_report", AsyncMock(return_value=provider))
+    monkeypatch.setattr(reports, "OUTBOX_LOCK_TIMEOUT", 0.02)
+    # This is a real SQLite lock, rather than a simulated timeout exception.
+    with usage_outbox.database() as connection:
+        connection.execute("BEGIN EXCLUSIVE")
+        result = await asyncio.wait_for(reports.report(date(2026, 12, 10), date(2026, 12, 10)), 0.5)
+    assert result["totals"] == provider["totals"]
+    assert result["comparison"]["status"] == "unavailable"
+    assert result["comparison"]["local"] is None

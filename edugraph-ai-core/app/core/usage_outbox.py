@@ -9,10 +9,10 @@ from app.config import settings
 
 
 @contextmanager
-def database():
+def database(*, timeout=5.0):
     path = Path(settings.RAW_DATA_DIR) / ".ai-usage-outbox.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as connection:
+    with closing(sqlite3.connect(path, timeout=timeout)) as connection:
         with connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS events (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL,
@@ -51,8 +51,8 @@ def pending(limit=100):
     return events
 
 
-def has_pending(start, end):
-    with database() as connection:
+def has_pending(start, end, *, timeout=5.0):
+    with database(timeout=timeout) as connection:
         return connection.execute(
             "SELECT 1 FROM events WHERE created_at >= ? AND created_at < ? LIMIT 1",
             (start.isoformat(), end.isoformat()),

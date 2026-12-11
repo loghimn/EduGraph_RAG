@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app.core.embedding import EmbeddingModel
-from app.core.ai_usage import init_usage_schema, usage_retry_worker
+from app.core.ai_usage import init_usage_schema, shutdown_usage, usage_retry_worker
 from app.db.neo4j_client import neo4j_client
 from app.config import settings
 
@@ -41,10 +41,10 @@ async def lifespan(app: FastAPI):
         try:
             await document_tasks.shutdown()
         finally:
-            if usage_worker is not None:
-                usage_worker.cancel()
-                await asyncio.gather(usage_worker, return_exceptions=True)
-            await neo4j_client.close()
+            try:
+                await shutdown_usage(usage_worker)
+            finally:
+                await neo4j_client.close()
 
 app = FastAPI(title="EduGraph-RAG AI Core", lifespan=lifespan)
 

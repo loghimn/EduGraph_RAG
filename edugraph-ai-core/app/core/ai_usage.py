@@ -5,7 +5,7 @@ import logging
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
@@ -18,10 +18,25 @@ from app.core.document_tasks import to_thread_owned
 logger = logging.getLogger(__name__)
 REPORT_ZONE = timezone(timedelta(hours=7), "Asia/Ho_Chi_Minh")
 USD_NANOS = 1_000_000_000
+START_ENQUEUE_TIMEOUT = 0.05
+_pending_writes: dict[asyncio.Task, dict] = {}
 USAGE_DDL = (
     "CREATE CONSTRAINT ai_usage_id IF NOT EXISTS FOR (u:AiUsage) REQUIRE u.id IS UNIQUE",
     "CREATE INDEX ai_usage_day IF NOT EXISTS FOR (u:AiUsage) ON (u.day)",
 )
+START_USAGE = """
+    MERGE (u:AiUsage {id: $id})
+    ON CREATE SET u += $fields, u.snapshot_sequence = $sequence
+"""
+UPDATE_USAGE = """
+    MERGE (u:AiUsage {id: $id})
+    SET u.snapshot_sequence = coalesce(u.snapshot_sequence, 0)
+    WITH u
+    WHERE u.snapshot_sequence < $sequence
+    SET u += $fields, u.snapshot_sequence = $sequence
+"""
+# The dependent SET above acquires the node's write lock before the sequence
+# check. Keep the check and snapshot update in that same locked transaction.
 
 # Standard text rates in USD per million tokens. Deployment overrides take precedence.
 # https://developers.openai.com/api/docs/models/gpt-5.4-mini
@@ -107,10 +122,49 @@ async def init_usage_schema():
             await (await session.run(statement)).consume()
 
 
-async def _write(statement: str, **parameters):
+async def _write(statement: str, *, send=True, **parameters):
     sequence = await to_thread_owned(usage_outbox.enqueue, statement, parameters)
-    if await _send(statement, parameters):
+    if send and await _send(statement, parameters | {"sequence": sequence}):
         await to_thread_owned(usage_outbox.acknowledge, parameters["id"], sequence)
+
+
+def has_pending_writes(ranges):
+    return any(
+        lower.isoformat() <= fields["day"] <= upper.isoformat()
+        for fields in _pending_writes.values() for lower, upper in ranges
+    )
+
+
+async def drain_usage_writes():
+    # Finish disk enqueues and their deferred snapshots on shutdown, leaving
+    # committed events available for replay on the next startup.
+    while _pending_writes:
+        await asyncio.gather(*list(_pending_writes))
+
+
+async def shutdown_usage(worker, timeout=5.0):
+    # Cancellation of to_thread_owned eventually re-raises CancelledError before
+    # returning to _send. Its SQLite thread can finish without starting a retry.
+    if worker is not None:
+        worker.cancel()
+    drain = asyncio.create_task(drain_usage_writes(), name="ai-usage-drain")
+    tasks = {drain} | ({worker} if worker is not None else set())
+
+    def finished(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Usage shutdown task failed", exc_info=error)
+
+    try:
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        if pending:
+            logger.warning("Usage shutdown exceeded %.1fs; leaving queued events for replay", timeout)
+    finally:
+        # Do not join again: cancellation may still be draining a stalled thread.
+        # Include deferred snapshots so none can send after Neo4j cleanup begins.
+        for task in tasks | set(_pending_writes):
+            if not task.done():
+                task.cancel()
+            task.add_done_callback(finished)
 
 
 async def _send(statement, parameters):
@@ -120,6 +174,9 @@ async def _send(statement, parameters):
         return False
     try:
         async with asyncio.timeout(3):
+            # Upgrade legacy outbox statements too, so previously queued snapshots
+            # cannot bypass the sequence guard after deployment.
+            statement = START_USAGE if "ON CREATE" in statement else UPDATE_USAGE
             await driver.execute_query(statement, parameters_=parameters)
         return True
     except Exception:
@@ -129,7 +186,7 @@ async def _send(statement, parameters):
 
 async def retry_usage_writes():
     for sequence, statement, parameters in await to_thread_owned(usage_outbox.pending):
-        if not await _send(statement, parameters):
+        if not await _send(statement, parameters | {"sequence": sequence}):
             break
         await to_thread_owned(usage_outbox.acknowledge, parameters["id"], sequence)
 
@@ -149,6 +206,8 @@ class UsageCall:
     provider: str
     model: str
     fields: dict
+    _start_write: asyncio.Task | None = field(default=None, repr=False, compare=False)
+    _deferred_write: asyncio.Task | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     async def start(cls, provider: str, model: str):
@@ -162,8 +221,44 @@ class UsageCall:
             "document_id": current.document_id,
             "status": "unknown",
         })
-        await _write("MERGE (u:AiUsage {id: $id}) ON CREATE SET u += $fields", id=call.id, fields=call.fields)
+
+        async def enqueue():
+            try:
+                # Only SQLite is on the start path; the worker sends to Neo4j.
+                await _write(START_USAGE, send=False, id=call.id, fields=call.fields)
+            except Exception:
+                logger.exception("Could not record initial usage for call %s", call.id)
+
+        task = asyncio.create_task(enqueue(), name=f"usage-start-{call.id}")
+        object.__setattr__(call, "_start_write", task)
+        _pending_writes[task] = call.fields
+        task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=START_ENQUEUE_TIMEOUT)
+        except TimeoutError:
+            # Keep ownership and let SQLite finish without delaying dispatch.
+            logger.warning("Initial usage enqueue continues in background for call %s", call.id)
         return call
+
+    async def _write_snapshot(self, fields):
+        previous = self._deferred_write or self._start_write
+        if previous is None or previous.done():
+            await _write(UPDATE_USAGE, id=self.id, fields=fields)
+            return
+
+        async def deferred():
+            try:
+                # Preserve enqueue order if the initial disk write exceeded its
+                # budget, without delaying a first token or fallback attempt.
+                await asyncio.shield(previous)
+                await _write(UPDATE_USAGE, id=self.id, fields=fields)
+            except Exception:
+                logger.exception("Could not record deferred usage for call %s", self.id)
+
+        task = asyncio.create_task(deferred(), name=f"usage-snapshot-{self.id}")
+        object.__setattr__(self, "_deferred_write", task)
+        _pending_writes[task] = self.fields
+        task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
 
     async def complete(self, response):
         model = getattr(response, "model", None) or self.model
@@ -171,10 +266,14 @@ class UsageCall:
                               getattr(response, "service_tier", None))
         fields["status"] = "priced" if fields["cost_nanos"] is not None else "unknown"
         fields["provider_response_id"] = getattr(response, "id", None)
-        await _write("MERGE (u:AiUsage {id: $id}) SET u += $fields", id=self.id, fields=self.fields | fields)
+        await self._write_snapshot(self.fields | fields)
 
     async def reject_if_unbilled(self, error: Exception):
         status = getattr(error, "status_code", None)
         if status in (400, 401, 403, 404, 422, 429):
-            await _write("MERGE (u:AiUsage {id: $id}) SET u += $fields", id=self.id,
-                         fields=self.fields | {"status": "rejected"})
+            try:
+                await self._write_snapshot(self.fields | {"status": "rejected"})
+            except Exception:
+                # Preserve the provider error so callers can refund and retry.
+                # Successfully queued events remain available to the worker.
+                logger.exception("Could not record rejected usage for call %s", self.id)

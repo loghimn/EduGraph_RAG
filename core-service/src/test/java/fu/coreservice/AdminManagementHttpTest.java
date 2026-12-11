@@ -124,12 +124,16 @@ class AdminManagementHttpTest {
         var docPage = new AdminAiUsageResponse.Page(List.of(docRow), true);
         when(ai.getAiUsage(date, date, "day", "month", 0, 0, null, "chat", 3, student.getUserId())).thenReturn(
                 new AdminAiUsageResponse(date, date, date, totals, totals, totals, List.of(), null, null, page, page, docPage,
-                        List.of(new AdminAiUsageResponse.Feature("chat", cost, 2, 1, tokens, costs))));
+                        List.of(new AdminAiUsageResponse.Feature("chat", cost, 2, 1, tokens, costs)),
+                        java.time.OffsetDateTime.parse("2026-12-11T12:00:00Z"), new AdminAiUsageResponse.Sync("syncing", 5)));
         String path = "/api/admin/ai-usage";
         send(get(path), null, null, 401);
         send(get(path), studentToken, null, 403);
         var report = send(get(path).param("start", date.toString()).param("end", date.toString())
                 .param("feature", "chat").param("documentsPage", "3").param("documentUser", student.getUserId().toString()), token, null, 200).path("data");
+        assertThat(report.path("sync").path("status").asText()).isEqualTo("syncing");
+        assertThat(report.path("sync").path("retryAfterSeconds").asInt()).isEqualTo(5);
+        assertThat(report.path("generatedAt").asText()).isNotBlank();
         assertThat(report.path("start").asText()).isEqualTo("2026-01-15");
         assertThat(report.path("accounts").path("items").get(0).path("username").asText()).isEqualTo(student.getUsername());
         assertThat(report.path("accounts").path("items").get(0).path("feature").asText()).isEqualTo("chat");

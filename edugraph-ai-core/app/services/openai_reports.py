@@ -9,10 +9,12 @@ from fastapi import HTTPException
 
 from app.config import settings
 from app.db.neo4j_client import neo4j_client
-from app.core.document_tasks import gather_owned, to_thread_owned
+from app.core.document_tasks import gather_owned
 from app.core import usage_outbox
 
 UTC = timezone.utc
+COMPARISON_TIMEOUT = 3.0
+OUTBOX_LOCK_TIMEOUT = 0.1
 _cache: dict = {}
 _inflight: dict = {}
 
@@ -162,9 +164,11 @@ async def local_comparison(start, end):
     lower = datetime.combine(start, time.min, UTC)
     upper = datetime.combine(end + timedelta(days=1), time.min, UTC)
     try:
-        if await to_thread_owned(usage_outbox.has_pending, lower, upper):
-            return {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(COMPARISON_TIMEOUT):
+            # This read can safely finish in its thread after cancellation: it
+            # neither acknowledges events nor sends anything to Neo4j.
+            if await asyncio.to_thread(usage_outbox.has_pending, lower, upper, timeout=OUTBOX_LOCK_TIMEOUT):
+                return {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
             async with neo4j_client.driver.session() as session:
                 first = await (await session.run("""
                     MATCH (u:AiUsage) WHERE u.provider = 'openai' AND u.status <> 'rejected'

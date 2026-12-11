@@ -7,14 +7,21 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 
 from app.core import ai_usage, usage_outbox
 from app.services import openai_reports
 
 
-@pytest.fixture(autouse=True)
-def storage(monkeypatch, tmp_path):
+@pytest_asyncio.fixture(autouse=True)
+async def storage(monkeypatch, tmp_path):
     monkeypatch.setattr(ai_usage.settings, "RAW_DATA_DIR", str(tmp_path))
+    # Storage correctness tests do not assume a disk operation finishes in 50ms.
+    # Latency/cancellation tests override this budget explicitly.
+    monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 1.0)
+    yield
+    while ai_usage._pending_writes:
+        await asyncio.gather(*list(ai_usage._pending_writes), return_exceptions=True)
 
 
 def response():
@@ -52,8 +59,8 @@ async def test_both_failed_writes_survive_reload_and_replay_without_duplicates(m
 
 
 @pytest.mark.asyncio
-async def test_completion_recovers_failed_start_and_removes_superseded_event(monkeypatch):
-    execute = AsyncMock(side_effect=[RuntimeError("outage"), None])
+async def test_completion_recovers_queued_start_and_removes_superseded_event(monkeypatch):
+    execute = AsyncMock()
     monkeypatch.setattr(ai_usage.neo4j_client, "driver", SimpleNamespace(execute_query=execute))
     call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
     assert len(usage_outbox.pending()) == 1
@@ -65,11 +72,11 @@ async def test_completion_recovers_failed_start_and_removes_superseded_event(mon
 
 @pytest.mark.asyncio
 async def test_failed_completion_and_rejection_remain_retryable(monkeypatch):
-    execute = AsyncMock(side_effect=[None, RuntimeError("outage")])
+    execute = AsyncMock(side_effect=RuntimeError("outage"))
     monkeypatch.setattr(ai_usage.neo4j_client, "driver", SimpleNamespace(execute_query=execute))
     call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
     await call.complete(response())
-    assert usage_outbox.pending()[0][2]["fields"]["status"] == "priced"
+    assert usage_outbox.pending()[-1][2]["fields"]["status"] == "priced"
     execute.side_effect = None
     await ai_usage.retry_usage_writes()
     assert usage_outbox.pending() == []
@@ -88,9 +95,10 @@ async def test_failed_completion_and_rejection_remain_retryable(monkeypatch):
 async def test_cancelled_write_is_retained(monkeypatch):
     execute = AsyncMock(side_effect=asyncio.CancelledError)
     monkeypatch.setattr(ai_usage.neo4j_client, "driver", SimpleNamespace(execute_query=execute))
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
     with pytest.raises(asyncio.CancelledError):
-        await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
-    assert len(usage_outbox.pending()) == 1
+        await call.complete(response())
+    assert len(usage_outbox.pending()) == 2
 
 
 @pytest.mark.asyncio
@@ -156,18 +164,20 @@ async def test_outbox_disk_waits_leave_event_loop_responsive(monkeypatch, operat
     original = getattr(usage_outbox, operation)
     observed_threads = []
 
-    def disk_operation(*args):
+    def disk_operation(*args, **kwargs):
         observed_threads.append(threading.get_ident())
         assert threading.get_ident() != event_loop_thread
         # Simulate disk/lock waiting until the event loop services an unrelated callback.
         loop.call_soon_threadsafe(heartbeat.set)
         assert heartbeat.wait(2), "Outbox I/O blocked the event loop"
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(usage_outbox, operation, disk_operation)
     monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
     if operation in ("enqueue", "acknowledge"):
-        await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+        call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+        if operation == "acknowledge":
+            await ai_usage.retry_usage_writes()
     elif operation == "pending":
         await ai_usage.retry_usage_writes()
     else:
@@ -204,6 +214,8 @@ async def test_enqueue_finishes_before_send_and_acknowledge(monkeypatch):
     monkeypatch.setattr(usage_outbox, "acknowledge", ack)
     monkeypatch.setattr(ai_usage, "_send", send)
     await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    assert order == ["enqueued"]
+    await ai_usage.retry_usage_writes()
     assert order == ["enqueued", "sent", "acknowledged"]
 
 
@@ -275,3 +287,428 @@ async def test_completion_storage_failure_preserves_answer_without_fallback(
     monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
     await ai_usage.retry_usage_writes()
     assert usage_outbox.pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_start", [False, True])
+async def test_send_upgrades_legacy_outbox_statements_with_sequence_guard(monkeypatch, legacy_start):
+    execute = AsyncMock()
+    monkeypatch.setattr(ai_usage.neo4j_client, "driver", SimpleNamespace(execute_query=execute))
+    legacy = "MERGE (u:AiUsage {id: $id}) " + ("ON CREATE " if legacy_start else "") + "SET u += $fields"
+    parameters = {"id": "legacy-call", "fields": {"status": "unknown"}, "sequence": 7}
+    assert await ai_usage._send(legacy, parameters)
+    statement = execute.await_args.args[0]
+    assert statement == (ai_usage.START_USAGE if legacy_start else ai_usage.UPDATE_USAGE)
+    assert execute.await_args.kwargs["parameters_"] == parameters
+    if not legacy_start:
+        # Lock the node before filtering: a WHERE before the dependent SET would
+        # allow another transaction to change the sequence after the check.
+        lock = statement.index("SET u.snapshot_sequence = coalesce(u.snapshot_sequence, 0)")
+        guard = statement.index("WHERE u.snapshot_sequence < $sequence")
+        update = statement.index("SET u += $fields, u.snapshot_sequence = $sequence")
+        assert lock < guard < update
+
+
+@pytest.mark.asyncio
+async def test_stale_replay_does_not_replace_newer_stream_snapshot(monkeypatch):
+    monkeypatch.setattr(ai_usage.neo4j_client, "driver", None)
+    call = await ai_usage.UsageCall.start("gemini", "gemini-2.5-flash")
+    await call.complete(SimpleNamespace(usage=SimpleNamespace(
+        prompt_tokens=10, completion_tokens=2, total_tokens=12,
+    )))
+    queued = usage_outbox.pending()
+    assert len(queued) == 2
+    old_sequence = queued[-1][0]
+    replay_started, resume_replay = asyncio.Event(), asyncio.Event()
+    stored, sent_sequences = {}, []
+    first_send = True
+
+    async def execute(statement, parameters_):
+        nonlocal first_send
+        if first_send:
+            first_send = False
+            replay_started.set()
+            await resume_replay.wait()
+        sequence = parameters_["sequence"]
+        sent_sequences.append(sequence)
+        # Model the database's locked, conditional update. The separate test
+        # above checks that the actual Cypher enforces that condition.
+        if statement == ai_usage.START_USAGE:
+            if not stored:
+                stored.update(parameters_["fields"], snapshot_sequence=sequence)
+        else:
+            assert statement == ai_usage.UPDATE_USAGE
+            if stored.get("snapshot_sequence", 0) < sequence:
+                stored.update(parameters_["fields"], snapshot_sequence=sequence)
+
+    monkeypatch.setattr(ai_usage.neo4j_client, "driver", SimpleNamespace(execute_query=execute))
+    replay = asyncio.create_task(ai_usage.retry_usage_writes())
+    try:
+        await asyncio.wait_for(replay_started.wait(), 2)
+        await call.complete(SimpleNamespace(usage=SimpleNamespace(
+            prompt_tokens=10, completion_tokens=20, total_tokens=35,
+        )))
+        newest = stored.copy()
+        assert newest["snapshot_sequence"] > old_sequence
+        assert newest["output_tokens"] == 25
+        # The live completion acknowledges even the rows in the replay's stale list.
+        assert usage_outbox.pending() == []
+        resume_replay.set()
+        await asyncio.wait_for(replay, 2)
+        assert old_sequence in sent_sequences  # The stale snapshot really was sent.
+        assert stored == newest
+        assert stored["cost_nanos"] == 65500
+        assert usage_outbox.pending() == []
+    finally:
+        resume_replay.set()
+        if not replay.done():
+            replay.cancel()
+        await asyncio.gather(replay, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["enqueue", "acknowledge"])
+async def test_initial_storage_failure_returns_usable_call_and_preserves_pending_events(monkeypatch, caplog, operation):
+    original = getattr(usage_outbox, operation)
+    monkeypatch.setattr(usage_outbox, operation, MagicMock(side_effect=sqlite3.OperationalError("disk failure")))
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+    with ai_usage.usage_actor("chat", "12", "42", "18"):
+        call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    assert call.id
+    assert call.fields["user_id"] == "12"
+    assert call.fields["session_id"] == "18"
+    assert ("Could not record initial usage" in caplog.text) == (operation == "enqueue")
+    queued = usage_outbox.pending()
+    assert len(queued) == (1 if operation == "acknowledge" else 0)
+    if queued:
+        assert queued[0][2]["id"] == call.id
+        assert queued[0][2]["fields"]["status"] == "unknown"
+
+    monkeypatch.setattr(usage_outbox, operation, original)
+    # Completion still carries the full identity, even if the initial enqueue failed.
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=False))
+    await call.complete(response())
+    completed = usage_outbox.pending()[-1][2]
+    assert completed["id"] == call.id
+    assert completed["fields"]["user_id"] == "12"
+    assert completed["fields"]["cost_nanos"] == 16500
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+    await ai_usage.retry_usage_writes()
+    assert usage_outbox.pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["enqueue", "acknowledge"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("primary_fails", [False, True])
+async def test_persistent_initial_storage_failure_allows_provider_and_fallback(
+    monkeypatch, caplog, operation, streaming, primary_fails,
+):
+    from app.core import llm
+
+    monkeypatch.setattr(llm.settings, "GEMINI_API_KEY", "test-fallback-key")
+    monkeypatch.setattr(llm.settings, "GEMINI_API_KEYS", "")
+    client = llm.LLMClient()
+    cache = MagicMock()
+    cache.__contains__.return_value = False
+    monkeypatch.setattr(llm, "cache", cache)
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.wait_and_deduct", AsyncMock())
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.update_from_headers", AsyncMock())
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.refund", AsyncMock())
+    original = getattr(usage_outbox, operation)
+    monkeypatch.setattr(usage_outbox, operation, MagicMock(side_effect=sqlite3.OperationalError("disk failure")))
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+    if streaming:
+        async def chunks():
+            yield SimpleNamespace(usage=usage, choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello"))])
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=" world"))])
+        primary = AsyncMock(side_effect=RuntimeError("provider down") if primary_fails else lambda **kwargs: chunks())
+        fallback = AsyncMock(side_effect=lambda **kwargs: chunks())
+        monkeypatch.setattr(client.openai_client.chat.completions, "create", primary)
+        monkeypatch.setattr(client.gemini_client.chat.completions, "create", fallback)
+        assert [token async for token in client.generate_stream("test")] == ["Hello", " world"]
+    else:
+        parsed = SimpleNamespace(usage=usage, choices=[SimpleNamespace(
+            message=SimpleNamespace(content="Hello world"), finish_reason="stop")])
+        raw = SimpleNamespace(headers={}, parse=lambda: parsed)
+        primary = AsyncMock(side_effect=RuntimeError("provider down") if primary_fails else None, return_value=raw)
+        fallback = AsyncMock(return_value=raw)
+        monkeypatch.setattr(client.openai_client.chat.completions.with_raw_response, "create", primary)
+        monkeypatch.setattr(client.gemini_client.chat.completions.with_raw_response, "create", fallback)
+        assert await client.generate("test", "initial-accounting-failure", {}) == "Hello world"
+    primary.assert_awaited_once()
+    if primary_fails:
+        fallback.assert_awaited_once()
+    else:
+        fallback.assert_not_awaited()
+    assert ("Could not record initial usage" in caplog.text) == (operation == "enqueue")
+    queued = usage_outbox.pending()
+    assert bool(queued) == (operation == "acknowledge")
+    monkeypatch.setattr(usage_outbox, operation, original)
+    await ai_usage.retry_usage_writes()
+    assert usage_outbox.pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["enqueue", "acknowledge"])
+@pytest.mark.parametrize("recovers_on_retry", [False, True])
+async def test_rejection_storage_failure_preserves_provider_error_refund_and_retry(
+    monkeypatch, caplog, operation, recovers_on_retry,
+):
+    import httpx2
+    import openai
+    from tenacity import wait_none
+    from app.core import llm
+
+    monkeypatch.setattr(llm.settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(llm.settings, "GEMINI_API_KEYS", "")
+    client = llm.LLMClient()
+    monkeypatch.setattr(client._call_provider.retry, "wait", wait_none())
+    deduct, refund = AsyncMock(), AsyncMock()
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.wait_and_deduct", deduct)
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.refund", refund)
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.update_from_headers", AsyncMock())
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+    enqueue, acknowledge = usage_outbox.enqueue, usage_outbox.acknowledge
+
+    def fail_rejection_enqueue(statement, parameters):
+        if parameters["fields"]["status"] == "rejected":
+            raise sqlite3.OperationalError("disk full")
+        return enqueue(statement, parameters)
+
+    def fail_rejection_acknowledge(call_id, sequence):
+        if any(params["id"] == call_id and params["fields"]["status"] == "rejected"
+               for _, _, params in usage_outbox.pending()):
+            raise sqlite3.OperationalError("database locked")
+        return acknowledge(call_id, sequence)
+
+    monkeypatch.setattr(usage_outbox, operation,
+                        fail_rejection_enqueue if operation == "enqueue" else fail_rejection_acknowledge)
+    provider_error = openai.RateLimitError(
+        "rate limited", response=httpx2.Response(429, request=httpx2.Request("POST", "https://example.test")), body=None,
+    )
+    parsed = SimpleNamespace(usage=None, choices=[SimpleNamespace(
+        message=SimpleNamespace(content="Recovered"), finish_reason="stop")])
+    raw = SimpleNamespace(headers={}, parse=lambda: parsed)
+    create = AsyncMock(side_effect=[provider_error, raw] if recovers_on_retry else provider_error)
+    monkeypatch.setattr(client.openai_client.chat.completions.with_raw_response, "create", create)
+    if recovers_on_retry:
+        assert await client._call_provider(client.openai_client, "model", "test prompt", False) == ("Recovered", "model")
+    else:
+        with pytest.raises(openai.RateLimitError) as caught:
+            await client._call_provider(client.openai_client, "model", "test prompt", False)
+        assert caught.value is provider_error
+    assert create.await_count == deduct.await_count == (2 if recovers_on_retry else 4)
+    assert refund.await_count == (1 if recovers_on_retry else 4)
+    assert all(call.args == (902,) for call in refund.await_args_list)
+    assert "Could not record rejected usage" in caplog.text
+    queued = usage_outbox.pending()
+    failed_attempts = 1 if recovers_on_retry else 4
+    assert len(queued) == failed_attempts * (2 if operation == "acknowledge" else 1)
+    assert sum(params["fields"]["status"] == "rejected" for _, _, params in queued) == (failed_attempts if operation == "acknowledge" else 0)
+    monkeypatch.setattr(usage_outbox, operation, enqueue if operation == "enqueue" else acknowledge)
+    await ai_usage.retry_usage_writes()
+    assert usage_outbox.pending() == []
+
+
+@pytest.mark.asyncio
+async def test_start_is_durable_without_waiting_for_a_neo4j_send(monkeypatch):
+    send = AsyncMock(side_effect=AssertionError("start must not send to Neo4j"))
+    monkeypatch.setattr(ai_usage, "_send", send)
+    call = await asyncio.wait_for(ai_usage.UsageCall.start("openai", "gpt-5.4-mini"), 0.5)
+    await ai_usage.drain_usage_writes()
+    send.assert_not_awaited()
+    events = usage_outbox.pending()
+    assert len(events) == 1
+    assert events[0][2]["id"] == call.id
+    assert events[0][2]["fields"]["status"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_fallback", [False, True])
+async def test_slow_sqlite_does_not_delay_stream_dispatch_first_tokens_or_fallback(monkeypatch, use_fallback):
+    import httpx2
+    import openai
+    from app.api import ai_usage as reports
+    from app.core import llm
+
+    monkeypatch.setattr(llm.settings, "GEMINI_API_KEY", "test-fallback-key")
+    monkeypatch.setattr(llm.settings, "GEMINI_API_KEYS", "")
+    monkeypatch.setattr(llm.settings, "MODEL_FALLBACK", "gemini-2.5-flash")
+    monkeypatch.setattr(llm.settings, "STREAM_FIRST_TOKEN_TIMEOUT", 0.2)
+    monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 0.15)
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.wait_and_deduct", AsyncMock())
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.refund", AsyncMock())
+    send = AsyncMock(return_value=False)
+    monkeypatch.setattr(ai_usage, "_send", send)
+    release = threading.Event()
+    enqueue = usage_outbox.enqueue
+
+    def slow_enqueue(*args):
+        assert release.wait(3), "test did not release SQLite"
+        return enqueue(*args)
+
+    monkeypatch.setattr(usage_outbox, "enqueue", slow_enqueue)
+    client = llm.LLMClient()
+
+    async def chunks():
+        for text, output in (("Hello", 2), (" world", 20)):
+            await asyncio.sleep(0.1)
+            yield SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=output, total_tokens=10 + output),
+                choices=[SimpleNamespace(delta=SimpleNamespace(content=text))],
+            )
+
+    provider_error = openai.RateLimitError(
+        "rate limited", response=httpx2.Response(429, request=httpx2.Request("POST", "https://example.test")), body=None,
+    )
+    primary = AsyncMock(side_effect=provider_error if use_fallback else lambda **kwargs: chunks())
+    fallback = AsyncMock(side_effect=lambda **kwargs: chunks())
+    monkeypatch.setattr(client.openai_client.chat.completions, "create", primary)
+    monkeypatch.setattr(client.gemini_client.chat.completions, "create", fallback)
+
+    async def consume():
+        return [token async for token in client.generate_stream("test")]
+
+    try:
+        # Both provider dispatch and usage-bearing first chunks finish while
+        # SQLite is still blocked, even though its wait exceeds the provider timer.
+        assert await asyncio.wait_for(consume(), 1.5) == ["Hello", " world"]
+        assert not release.is_set()
+        primary.assert_awaited_once()
+        assert fallback.await_count == int(use_fallback)
+        send.assert_not_awaited()
+        today = datetime.now(ai_usage.REPORT_ZONE).date()
+        assert await reports.usage_sync_status({(today, today)}) == "syncing"
+    finally:
+        release.set()
+        await asyncio.wait_for(ai_usage.drain_usage_writes(), 3)
+    grouped = {}
+    for sequence, _, parameters in usage_outbox.pending():
+        grouped.setdefault(parameters["id"], []).append((sequence, parameters["fields"]))
+    assert len(grouped) == (2 if use_fallback else 1)
+    for snapshots in grouped.values():
+        assert snapshots[0][1]["status"] == "unknown"
+        assert [sequence for sequence, _ in snapshots] == sorted(sequence for sequence, _ in snapshots)
+        if snapshots[-1][1]["status"] == "priced":
+            assert [fields["output_tokens"] for _, fields in snapshots[1:]] == [2, 20]
+        else:
+            assert snapshots[-1][1]["status"] == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_keeps_ownership_of_its_pending_enqueue(monkeypatch):
+    release, started = threading.Event(), threading.Event()
+    enqueue = usage_outbox.enqueue
+
+    def slow_enqueue(*args):
+        started.set()
+        assert release.wait(3)
+        return enqueue(*args)
+
+    monkeypatch.setattr(usage_outbox, "enqueue", slow_enqueue)
+    monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 2)
+    start = asyncio.create_task(ai_usage.UsageCall.start("openai", "gpt-5.4-mini"))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 0.5)
+    finally:
+        release.set()
+        await ai_usage.drain_usage_writes()
+        await asyncio.gather(start, return_exceptions=True)
+    assert len(usage_outbox.pending()) == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_neo4j_while_worker_sqlite_read_is_stalled(monkeypatch):
+    from app import main
+    from app.core.document_tasks import document_tasks
+    from app.services import ingest
+
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    await ai_usage.drain_usage_writes()
+    pending = usage_outbox.pending
+    release, started, finished = threading.Event(), threading.Event(), threading.Event()
+    worker_tasks = []
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(ai_usage, "_send", send)
+
+    def stalled_pending():
+        started.set()
+        try:
+            assert release.wait(3), "test did not release SQLite"
+            return pending()
+        finally:
+            finished.set()
+
+    async def worker():
+        worker_tasks.append(asyncio.current_task())
+        await ai_usage.usage_retry_worker()
+
+    async def shutdown(task):
+        await ai_usage.shutdown_usage(task, timeout=0.02)
+
+    close = AsyncMock()
+    monkeypatch.setattr(usage_outbox, "pending", stalled_pending)
+    monkeypatch.setattr(main.neo4j_client, "connect", AsyncMock())
+    monkeypatch.setattr(main.neo4j_client, "close", close)
+    monkeypatch.setattr(main, "EmbeddingModel", MagicMock())
+    monkeypatch.setattr(main, "init_usage_schema", AsyncMock())
+    monkeypatch.setattr(main, "usage_retry_worker", worker)
+    monkeypatch.setattr(main, "shutdown_usage", shutdown)
+    monkeypatch.setattr(document_tasks, "shutdown", AsyncMock())
+    monkeypatch.setattr(ingest, "recover_processing_documents", AsyncMock())
+
+    async def lifecycle():
+        async with main.lifespan(main.app):
+            assert await asyncio.to_thread(started.wait, 1)
+
+    try:
+        await asyncio.wait_for(lifecycle(), 1)
+        close.assert_awaited_once()
+        assert not release.is_set()
+        send.assert_not_awaited()
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 1)
+        await asyncio.gather(*worker_tasks, return_exceptions=True)
+    send.assert_not_awaited()
+    assert [params["id"] for _, _, params in pending()] == [call.id]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_abandons_slow_enqueue_without_sending_deferred_snapshots(monkeypatch):
+    enqueue = usage_outbox.enqueue
+    release, started, finished = threading.Event(), threading.Event(), threading.Event()
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(ai_usage, "_send", send)
+    monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 0.01)
+
+    def stalled_enqueue(*args):
+        started.set()
+        try:
+            assert release.wait(3), "test did not release SQLite"
+            return enqueue(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(usage_outbox, "enqueue", stalled_enqueue)
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    tasks = list(ai_usage._pending_writes)
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        await call.complete(response())
+        tasks = list(ai_usage._pending_writes)
+        await asyncio.wait_for(ai_usage.shutdown_usage(None, timeout=0.02), 0.5)
+        assert not release.is_set()
+        send.assert_not_awaited()
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 1)
+        await asyncio.gather(*tasks, return_exceptions=True)
+    send.assert_not_awaited()
+    # The committed start was never acknowledged, so it can be replayed on restart.
+    assert [params["id"] for _, _, params in usage_outbox.pending()] == [call.id]

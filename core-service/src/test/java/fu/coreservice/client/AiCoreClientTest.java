@@ -107,6 +107,7 @@ class AiCoreClientTest {
                 .andExpect(header("X-Internal-Key", "test-key"))
                 .andRespond(withSuccess("""
                         {"start":"2026-01-01","end":"2026-01-15","asOf":"2026-01-16",
+                         "generatedAt":"2026-12-11T12:00:00Z","sync":{"status":"syncing","retryAfterSeconds":5},
                          "today":{"costUsd":0.000001485,"calls":1,"unknownCalls":0},
                          "series":[{"from":"2026-01-01","to":"2026-01-04","costUsd":0,"calls":0,"unknownCalls":0}],
                          "accounts":{"items":[{"userId":"15","feature":"chat","costUsd":0.002,"calls":3,
@@ -118,6 +119,9 @@ class AiCoreClientTest {
                         """, MediaType.APPLICATION_JSON));
         var report = client.getAiUsage(start, end, "week", "quarter", 1, 2, 15L, "chat", 3, 16L);
         assertThat(report.start()).isEqualTo(start);
+        assertThat(report.sync().status()).isEqualTo("syncing");
+        assertThat(report.sync().retryAfterSeconds()).isEqualTo(5);
+        assertThat(report.generatedAt()).isNotNull();
         assertThat(report.today().costUsd()).isEqualByComparingTo("0.000001485");
         assertThat(report.series().getFirst().to()).isEqualTo(LocalDate.of(2026, 1, 4));
         assertThat(report.accounts().items().getFirst().feature()).isEqualTo("chat");

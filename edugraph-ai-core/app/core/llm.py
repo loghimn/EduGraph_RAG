@@ -299,6 +299,8 @@ class LLMClient:
             return content
 
     async def _open_usage_stream(self, client, provider, model, prompt):
+        # Start has its own short SQLite budget; it never waits for Neo4j.
+        # The first-token timeout below measures only the provider attempt.
         call = await UsageCall.start(provider, model)
 
         async def open_and_read():

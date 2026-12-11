@@ -2,18 +2,21 @@ package fu.coreservice.dto.admin;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 
 public record AdminAiUsageResponse(
         LocalDate start, LocalDate end, LocalDate asOf, Totals today, Totals month, Totals selected,
         List<Bucket> series, Bucket current, Bucket previous, Page accounts, Page sessions, Page documents,
-        List<Feature> features
+        List<Feature> features, OffsetDateTime generatedAt, Sync sync
 ) {
     public AdminAiUsageResponse {
         if (documents == null) documents = new Page(List.of(), false);
         if (features == null) features = List.of();
     }
+
+    public record Sync(String status, Integer retryAfterSeconds) {}
 
     public record Tokens(long input, long cachedInput, long output, long total, long unknownCalls) {}
 
@@ -49,6 +52,6 @@ public record AdminAiUsageResponse(
     public AdminAiUsageResponse withNames(Map<String, String> names, Map<String, String> documentNames, Map<String, String> sessionTitles) {
         return new AdminAiUsageResponse(start, end, asOf, today, month, selected, series, current, previous,
                 accounts.withNames(names, documentNames, sessionTitles), sessions.withNames(names, documentNames, sessionTitles),
-                documents.withNames(names, documentNames, sessionTitles), features);
+                documents.withNames(names, documentNames, sessionTitles), features, generatedAt, sync);
     }
 }
