@@ -54,11 +54,7 @@ BY_DATE = """
     WHERE u.day >= $start AND u.day <= $end AND u.status <> 'rejected'
     AND ($feature IS NULL OR coalesce(u.feature, 'unknown') = $feature)
 """
-DAILY = BY_DATE + ENRICH + " RETURN u.day AS day, " + MEASURES
-FEATURE_TOTALS = BY_DATE + ENRICH + """
-    RETURN coalesce(u.feature, 'unknown') AS feature, """ + MEASURES + """
-    ORDER BY cost DESC, feature
-"""
+DAILY = BY_DATE + ENRICH + " RETURN u.day AS day, coalesce(u.feature, 'unknown') AS feature, " + MEASURES
 ACCOUNTS = BY_DATE + ENRICH + """
     RETURN u.user_id AS userId, coalesce(u.feature, 'unknown') AS feature, """ + MEASURES + """
     ORDER BY cost DESC, calls DESC, userId, feature
@@ -178,17 +174,31 @@ async def _report_rows(tx, ranges, start, end, account_page, session_page, sessi
         return await result.data()
 
     # Avoid scanning intervening years when a historic filter and today's totals are requested.
-    daily = {}
-    for lower, upper in ranges:
-        if any(other_lower <= lower and upper <= other_upper and (other_lower, other_upper) != (lower, upper)
-               for other_lower, other_upper in ranges):
-            continue
+    merged_ranges = []
+    for lower, upper in sorted(ranges):
+        if merged_ranges and lower <= merged_ranges[-1][1] + DAY:
+            merged_ranges[-1] = (merged_ranges[-1][0], max(upper, merged_ranges[-1][1]))
+        else:
+            merged_ranges.append((lower, upper))
+    # Materialize each day/feature once, then derive both views from those observations.
+    daily, feature_rows = {}, {}
+    for lower, upper in merged_ranges:
         for row in await query(DAILY, lower, upper):
-            daily[date.fromisoformat(row["day"])] = row
+            day = date.fromisoformat(row["day"])
+            measures = daily.setdefault(day, dict.fromkeys(("cost", "calls", "unknown", *METRICS), 0))
+            for key in measures:
+                measures[key] += row.get(key, 0) or 0
+            if start <= day <= end:
+                feature_rows.setdefault(row["feature"], []).append(row)
     accounts = await query(ACCOUNTS, start, end, offset=account_page * PAGE_SIZE, limit=PAGE_SIZE + 1)
     sessions = await query(SESSIONS, start, end, offset=session_page * PAGE_SIZE, limit=PAGE_SIZE + 1, user=session_user)
     documents = await query(DOCUMENTS, start, end, offset=document_page * PAGE_SIZE, limit=PAGE_SIZE + 1, user=document_user)
-    features = await query(FEATURE_TOTALS, start, end)
+    features = [
+        {"feature": name, **{key: sum(row.get(key, 0) or 0 for row in rows)
+                              for key in ("cost", "calls", "unknown", *METRICS)}}
+        for name, rows in feature_rows.items()
+    ]
+    features.sort(key=lambda row: (-row["cost"], row["feature"]))
     return daily, accounts, sessions, documents, features
 
 

@@ -55,6 +55,18 @@ def usage_actor(feature: str, user_id: str, course_id: str | None, session_id: s
 def usage_values(provider, model, usage, service_tier=None):
     prompt = getattr(usage, "prompt_tokens", None)
     output = getattr(usage, "completion_tokens", None)
+    if provider == "gemini":
+        # Gemini's OpenAI-compatible endpoint excludes thinking from completion_tokens.
+        # total_tokens includes it: thinking = total - prompt - completion.
+        # https://discuss.ai.google.dev/t/question-with-usage-in-openai-compatibility/98760
+        total = getattr(usage, "total_tokens", None)
+        if (all(type(value) is int and value >= 0 for value in (prompt, output, total))
+                and total >= prompt + output):
+            thinking = total - prompt - output
+            output += thinking
+        else:
+            # Never record a partial output count as a fully priced call.
+            output = None
     details = getattr(usage, "prompt_tokens_details", None)
     cached = getattr(details, "cached_tokens", None) or 0
     rates = {**DEFAULT_RATES, **(settings.AI_USAGE_PRICES or {})}
@@ -119,6 +131,7 @@ class UsageCall:
         call = cls(uuid4().hex, provider, model, {
             "created_at": now, "day": now.astimezone(REPORT_ZONE).date().isoformat(),
             "provider": provider, "model": model, "feature": current.feature,
+            "project_id": (settings.OPENAI_USAGE_PROJECT_ID.strip() or None) if provider == "openai" else None,
             "user_id": current.user_id, "course_id": current.course_id, "session_id": current.session_id,
             "document_id": current.document_id,
             "status": "unknown",

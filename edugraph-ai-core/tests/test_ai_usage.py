@@ -65,9 +65,65 @@ def test_prices_cached_input_and_output_including_reasoning():
     values = ai_usage.usage_values("openai", "gpt-5.4-mini-2026-03-17", usage)
     assert values["cost_nanos"] == 1_965_000
     assert (values["input_cost_nanos"], values["cached_input_cost_nanos"], values["output_cost_nanos"]) == (600_000, 15_000, 1_350_000)
-    assert ai_usage.usage_values("gemini", "gemini-2.5-flash", usage)["cost_nanos"] == 996_000
     assert ai_usage.usage_values("openai", "unknown-model", usage)["cost_nanos"] is None
     assert ai_usage.usage_values("openai", "gpt-5.4-mini", None)["cost_nanos"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider,project,expected", [
+    ("openai", " proj_current ", "proj_current"),
+    ("openai", "", None),
+    ("gemini", "proj_current", None),
+])
+async def test_usage_retains_project_at_call_start(monkeypatch, provider, project, expected):
+    monkeypatch.setattr(ai_usage.settings, "OPENAI_USAGE_PROJECT_ID", project)
+    write = AsyncMock()
+    monkeypatch.setattr(ai_usage, "_write", write)
+    call = await ai_usage.UsageCall.start(provider, "test-model")
+    assert write.await_args.kwargs["fields"]["project_id"] == expected
+    monkeypatch.setattr(ai_usage.settings, "OPENAI_USAGE_PROJECT_ID", "proj_next")
+    await call.complete(SimpleNamespace(usage=None))
+    assert write.await_args.kwargs["fields"]["project_id"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking", [0, 120])
+async def test_gemini_prices_visible_and_thinking_output_from_total_tokens(monkeypatch, thinking):
+    from openai.types import CompletionUsage
+
+    usage = CompletionUsage(prompt_tokens=1000, completion_tokens=300, total_tokens=1300 + thinking,
+                            prompt_tokens_details={"cached_tokens": 200})
+    write = AsyncMock()
+    monkeypatch.setattr(ai_usage, "_write", write)
+    call = await ai_usage.UsageCall.start("gemini", "gemini-2.5-flash")
+    await call.complete(SimpleNamespace(usage=usage))
+    fields = write.await_args.kwargs["fields"]
+    assert fields["status"] == "priced"
+    assert fields["output_tokens"] == 300 + thinking
+    assert fields["output_cost_nanos"] == 750_000 + thinking * 2500
+    assert fields["cost_nanos"] == 996_000 + thinking * 2500
+    assert fields["input_cost_nanos"] == 240_000
+    assert fields["cached_input_cost_nanos"] == 6_000
+    assert sum(fields[key] for key in ("input_cost_nanos", "cached_input_cost_nanos", "output_cost_nanos")) == fields["cost_nanos"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [None, -1, 1299, "1420", True])
+async def test_gemini_unknown_thinking_count_is_not_stored_as_priced(monkeypatch, total):
+    usage = SimpleNamespace(prompt_tokens=1000, completion_tokens=300)
+    if total is not None:
+        usage.total_tokens = total
+    write = AsyncMock()
+    monkeypatch.setattr(ai_usage, "_write", write)
+    call = await ai_usage.UsageCall.start("gemini", "gemini-2.5-flash")
+    await call.complete(SimpleNamespace(usage=usage))
+    fields = write.await_args.kwargs["fields"]
+    assert fields["status"] == "unknown"
+    assert fields["input_tokens"] == 1000
+    assert fields["output_tokens"] is None
+    assert fields["cost_nanos"] is None
+    assert fields["output_cost_nanos"] is None
+    assert fields["rates_usd_per_million"] is None
 
 
 def test_known_tokens_remain_available_when_the_model_price_is_unknown():
@@ -252,9 +308,9 @@ async def test_task_filter_applies_to_totals_and_both_paginated_tables():
     first, last = date(2026, 1, 1), date(2026, 1, 15)
     await reports._report_rows(tx, {(first, last)}, first, last, 1, 2, "12", "chat", 3, "13")
 
-    daily, accounts, sessions, documents, features = tx.run.await_args_list
-    assert all(query.kwargs["feature"] == "chat" for query in (daily, accounts, sessions, documents, features))
-    assert all("$feature" in query.args[0] for query in (daily, accounts, sessions, documents, features))
+    daily, accounts, sessions, documents = tx.run.await_args_list
+    assert all(query.kwargs["feature"] == "chat" for query in (daily, accounts, sessions, documents))
+    assert all("$feature" in query.args[0] for query in (daily, accounts, sessions, documents))
     assert accounts.kwargs["offset"] == 20
     assert sessions.kwargs["offset"] == 40
     assert sessions.kwargs["user"] == "12"
@@ -264,5 +320,53 @@ async def test_task_filter_applies_to_totals_and_both_paginated_tables():
     assert "user" not in accounts.kwargs and "user" not in daily.kwargs
     assert "u.document_id AS documentId" in documents.args[0]
     assert "u.feature IN ['document_ingestion', 'document_review']" in documents.args[0]
-    assert "SKIP" not in features.args[0] and "LIMIT" not in features.args[0]
-    assert "user" not in features.kwargs and "offset" not in features.kwargs
+    assert "SKIP" not in daily.args[0] and "LIMIT" not in daily.args[0]
+    assert "coalesce(u.feature, 'unknown') AS feature" in daily.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completes_after_read", [False, True])
+async def test_daily_and_features_share_materialized_observations(completes_after_read):
+    first, middle, last = date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3)
+    rows = [
+        {"day": first.isoformat(), "feature": "chat", "cost": 100, "calls": 1, "unknown": 0},
+        {"day": middle.isoformat(), "feature": "chat", "cost": 200, "calls": 1, "unknown": 0,
+         "input": 10, "cached": 2, "output": 4, "input_cost": 100, "cached_cost": 20, "output_cost": 80},
+        {"day": middle.isoformat(), "feature": "unknown", "cost": 0, "calls": 1, "unknown": 1,
+         "unknown_tokens": 1, "unknown_breakdown": 1},
+        {"day": last.isoformat(), "feature": "chat", "cost": 300, "calls": 1, "unknown": 0},
+    ]
+
+    async def run(statement, **params):
+        if statement != reports.DAILY:
+            return SimpleNamespace(data=AsyncMock(return_value=[]))
+        assert (params["start"], params["end"]) == (first.isoformat(), last.isoformat())
+        observed = [row.copy() for row in rows]
+        if completes_after_read:
+            rows[2].update(cost=500, unknown=0, unknown_tokens=0, unknown_breakdown=0)
+        return SimpleNamespace(data=AsyncMock(return_value=observed))
+
+    tx = SimpleNamespace(run=AsyncMock(side_effect=run))
+    daily, _, _, _, features = await reports._report_rows(
+        tx, {(first, middle), (middle, last)}, middle, last, 0, 0, None, None,
+    )
+    assert sum(call.args[0] == reports.DAILY for call in tx.run.await_args_list) == 1
+    assert [row["feature"] for row in features] == ["chat", "unknown"]
+    selected = reports.totals(daily, middle, last)
+    assert reports.aggregate(features) == selected
+    assert selected["costUsd"] == 500 / ai_usage.USD_NANOS
+    assert selected["calls"] == 3
+    assert selected["unknownCalls"] == 1
+    assert selected["tokens"]["total"] == 14
+    assert selected["tokens"]["unknownCalls"] == 1
+    assert reports.totals(daily, first, last)["calls"] == 4
+
+
+@pytest.mark.asyncio
+async def test_materialized_report_keeps_empty_features_empty():
+    tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=[]))))
+    day = date(2026, 1, 1)
+    daily, _, _, _, features = await reports._report_rows(tx, {(day, day)}, day, day, 0, 0, None, None)
+    assert daily == {}
+    assert features == []
+    assert reports.aggregate(features) == reports.totals(daily, day, day)

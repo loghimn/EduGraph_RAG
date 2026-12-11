@@ -27,7 +27,7 @@ def configuration(monkeypatch):
     monkeypatch.setattr(reports.settings, "OPENAI_ADMIN_KEY", SecretStr("secret-admin-test"))
     monkeypatch.setattr(reports.settings, "OPENAI_USAGE_PROJECT_ID", "proj_test")
     monkeypatch.setattr(reports, "_cache", {})
-    monkeypatch.setattr(reports, "_lock", asyncio.Lock())
+    monkeypatch.setattr(reports, "_inflight", {})
 
 
 def mock_http(monkeypatch, handler):
@@ -116,8 +116,8 @@ async def test_mismatched_project_or_incomplete_pagination_is_not_silently_accep
 async def test_local_comparison_uses_raw_utc_timestamps_and_excludes_gemini(monkeypatch, tracked, unknown, status):
     run = AsyncMock(side_effect=[
         SimpleNamespace(single=AsyncMock(return_value={"trackedFrom": tracked})),
-        SimpleNamespace(single=AsyncMock(return_value={"cost": 100000000, "calls": 2, "unknownCalls": unknown,
-            "inputTokens": 100, "cachedInputTokens": 20, "outputTokens": 30})),
+        SimpleNamespace(data=AsyncMock(return_value=[{"projectId": "proj_test", "cost": 100000000, "calls": 2, "unknownCalls": unknown,
+            "inputTokens": 100, "cachedInputTokens": 20, "outputTokens": 30}])),
     ])
     @asynccontextmanager
     async def session():
@@ -129,6 +129,53 @@ async def test_local_comparison_uses_raw_utc_timestamps_and_excludes_gemini(monk
     assert result["local"]["totalTokens"] == 130
     assert run.await_args.kwargs == {"start": datetime(2026, 12, 10, tzinfo=UTC), "end": datetime(2026, 12, 11, tzinfo=UTC)}
     assert all("u.provider = 'openai'" in call.args[0] for call in run.await_args_list)
+    assert "u.project_id = $project" in run.await_args_list[0].args[0]
+    assert run.await_args_list[0].kwargs == {"project": "proj_test"}
+    assert "u.project_id AS projectId" in run.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("foreign_project", ["proj_old", None, ""])
+@pytest.mark.parametrize("has_current_records", [False, True])
+async def test_project_change_and_legacy_records_prevent_a_misleading_difference(monkeypatch, foreign_project, has_current_records):
+    tracked = datetime(2026, 12, 1, tzinfo=UTC) if has_current_records else None
+    rows = [{"projectId": foreign_project, "cost": 900000000, "calls": 1}]
+    if has_current_records:
+        rows.append({"projectId": "proj_test", "cost": 100000000, "calls": 1})
+    run = AsyncMock(side_effect=[
+        SimpleNamespace(single=AsyncMock(return_value={"trackedFrom": tracked})),
+        SimpleNamespace(data=AsyncMock(return_value=rows)),
+    ])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(run=run)
+
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    monkeypatch.setattr(reports, "provider_report", AsyncMock(return_value={"totals": {"costUsd": Decimal("0.1")}}))
+    result = await reports.report(date(2026, 12, 10), date(2026, 12, 10))
+    assert result["comparison"]["status"] == "scope_unavailable"
+    assert result["comparison"]["local"] is None
+    assert result["comparison"]["differenceUsd"] is None
+
+
+@pytest.mark.asyncio
+async def test_current_project_only_retains_available_difference(monkeypatch):
+    run = AsyncMock(side_effect=[
+        SimpleNamespace(single=AsyncMock(return_value={"trackedFrom": datetime(2026, 12, 1, tzinfo=UTC)})),
+        SimpleNamespace(data=AsyncMock(return_value=[{"projectId": "proj_test", "cost": 100000000,
+            "calls": 1, "unknownCalls": 0, "inputTokens": 10, "cachedInputTokens": 0, "outputTokens": 2}])),
+    ])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(run=run)
+
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    monkeypatch.setattr(reports, "provider_report", AsyncMock(return_value={"totals": {"costUsd": Decimal("0.3")}}))
+    result = await reports.report(date(2026, 12, 10), date(2026, 12, 10))
+    assert result["comparison"]["status"] == "available"
+    assert result["comparison"]["differenceUsd"] == Decimal("0.2")
 
 
 def test_internal_route_auth_and_date_validation():
@@ -146,3 +193,106 @@ async def test_graph_failure_does_not_hide_provider_reports(monkeypatch):
     local = await reports.local_comparison(date(2026, 12, 10), date(2026, 12, 10))
     assert local["status"] == "unavailable"
     assert local["differenceUsd"] is None
+
+
+@pytest.mark.asyncio
+async def test_unrelated_fetches_and_valid_cache_hits_are_independent(monkeypatch):
+    cached_day = date(2026, 12, 8)
+    days = [date(2026, 12, 9), date(2026, 12, 10)]
+    started = {day: asyncio.Event() for day in days}
+    release = asyncio.Event()
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        day = datetime.fromtimestamp(int(request.url.params["start_time"]), UTC).date()
+        if day in started:
+            started[day].set()
+            await release.wait()
+        return httpx.Response(200, json={"data": [], "has_more": False})
+
+    mock_http(monkeypatch, handler)
+    cached = await reports.provider_report(cached_day, cached_day)
+    tasks = [asyncio.create_task(reports.provider_report(day, day)) for day in days]
+    try:
+        async with asyncio.timeout(2):
+            for event in started.values():
+                await event.wait()
+            assert await reports.provider_report(cached_day, cached_day) is cached
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert len(calls) == 6
+    assert await reports.provider_report(cached_day, cached_day) is cached
+    assert len(calls) == 6
+    assert reports._inflight == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("status", [200, 500])
+async def test_same_key_coalesces_fetches_and_cleans_up_for_retry(monkeypatch, refresh, status):
+    day = date(2026, 12, 10)
+    started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        started.set()
+        await release.wait()
+        return httpx.Response(status, json={"data": [], "has_more": False})
+
+    async def follower():
+        joined.set()
+        return await reports.provider_report(day, day, refresh)
+
+    mock_http(monkeypatch, handler)
+    first = asyncio.create_task(reports.provider_report(day, day, refresh))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(follower())
+    await asyncio.wait_for(joined.wait(), 2)
+    release.set()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert len(calls) == 2
+    assert reports._inflight == {}
+    if status == 200:
+        assert results[0] is results[1]
+        assert not isinstance(results[0], Exception)
+    else:
+        assert all(isinstance(result, HTTPException) and result.status_code == 502 for result in results)
+        assert reports._cache == {}
+        status = 200
+        assert (await reports.provider_report(day, day))["source"] == "openai"
+        assert len(calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_does_not_cancel_shared_fetch(monkeypatch):
+    day = date(2026, 12, 10)
+    started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={"data": [], "has_more": False})
+
+    async def follower():
+        joined.set()
+        return await reports.provider_report(day, day)
+
+    mock_http(monkeypatch, handler)
+    first = asyncio.create_task(reports.provider_report(day, day))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(follower())
+    await asyncio.wait_for(joined.wait(), 2)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    result = await asyncio.wait_for(second, 2)
+    assert result["source"] == "openai"
+    assert len(calls) == 2
+    assert reports._inflight == {}
+    assert await reports.provider_report(day, day) is result

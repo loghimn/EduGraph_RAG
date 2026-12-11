@@ -13,7 +13,7 @@ from app.core.document_tasks import gather_owned
 
 UTC = timezone.utc
 _cache: dict = {}
-_lock = asyncio.Lock()
+_inflight: dict = {}
 
 
 def report_range(start: date | None, end: date | None):
@@ -105,39 +105,59 @@ async def provider_report(start, end, refresh=False):
     if not key or not project:
         raise HTTPException(503, "Configure OPENAI_ADMIN_KEY and OPENAI_USAGE_PROJECT_ID on AI Core.")
     cache_key = (key, project, start, end)
-    async with _lock:
-        cached = _cache.get(cache_key)
-        if not refresh and cached and clock.monotonic() - cached[0] < 60:
-            return cached[1]
-        lower = int(datetime.combine(start, time.min, UTC).timestamp())
-        upper = int(datetime.combine(end + timedelta(days=1), time.min, UTC).timestamp())
-        common = [("start_time", lower), ("end_time", upper), ("bucket_width", "1d"),
-                  ("project_ids", project), ("group_by", "project_id")]
-        try:
-            # Entire paginated fetch stays below core-service's 30-second read timeout.
-            async with asyncio.timeout(23):
-                async with httpx.AsyncClient(base_url="https://api.openai.com/v1/", timeout=10,
-                                             headers={"Authorization": f"Bearer {key}"}) as client:
-                    costs, usage = await gather_owned(
-                        fetch_pages(client, "organization/costs", common + [("group_by", "line_item"), ("limit", 180)]),
-                        fetch_pages(client, "organization/usage/completions", common + [("group_by", "model"), ("limit", 31)]),
-                    )
-            result = {"source": "openai", "projectId": project, "start": start, "end": end,
-                      "timezone": "UTC", "fetchedAt": datetime.now(UTC),
-                      **aggregate_reports(costs, usage, start, end, project)}
-        except HTTPException:
-            raise
-        except (TimeoutError, httpx.RequestError):
-            raise HTTPException(503, "OpenAI reports are temporarily unavailable. Try again shortly.") from None
-        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
-            raise HTTPException(502, "OpenAI returned an invalid or incomplete report.") from None
-        _cache.clear()
-        _cache[cache_key] = (clock.monotonic(), result)
-        return result
+    cached = _cache.get(cache_key)
+    if not refresh and cached and clock.monotonic() - cached[0] < 60:
+        return cached[1]
+    task = _inflight.get(cache_key)
+    if task is None:
+        task = asyncio.create_task(_fetch_provider_report(key, project, start, end, cache_key))
+        _inflight[cache_key] = task
+
+        def finished(done):
+            _inflight.pop(cache_key, None)
+            # A cancelled caller may leave no waiter to retrieve a provider failure.
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+    # One caller's cancellation must not cancel a fetch shared with other callers.
+    return await asyncio.shield(task)
+
+
+async def _fetch_provider_report(key, project, start, end, cache_key):
+    lower = int(datetime.combine(start, time.min, UTC).timestamp())
+    upper = int(datetime.combine(end + timedelta(days=1), time.min, UTC).timestamp())
+    common = [("start_time", lower), ("end_time", upper), ("bucket_width", "1d"),
+              ("project_ids", project), ("group_by", "project_id")]
+    try:
+        # Entire paginated fetch stays below core-service's 30-second read timeout.
+        async with asyncio.timeout(23):
+            async with httpx.AsyncClient(base_url="https://api.openai.com/v1/", timeout=10,
+                                         headers={"Authorization": f"Bearer {key}"}) as client:
+                costs, usage = await gather_owned(
+                    fetch_pages(client, "organization/costs", common + [("group_by", "line_item"), ("limit", 180)]),
+                    fetch_pages(client, "organization/usage/completions", common + [("group_by", "model"), ("limit", 31)]),
+                )
+        result = {"source": "openai", "projectId": project, "start": start, "end": end,
+                  "timezone": "UTC", "fetchedAt": datetime.now(UTC),
+                  **aggregate_reports(costs, usage, start, end, project)}
+    except HTTPException:
+        raise
+    except (TimeoutError, httpx.RequestError):
+        raise HTTPException(503, "OpenAI reports are temporarily unavailable. Try again shortly.") from None
+    except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+        raise HTTPException(502, "OpenAI returned an invalid or incomplete report.") from None
+    for expired in [item for item, (stored, _) in _cache.items() if clock.monotonic() - stored >= 60]:
+        del _cache[expired]
+    _cache[cache_key] = (clock.monotonic(), result)
+    return result
 
 
 async def local_comparison(start, end):
-    """Same UTC interval, OpenAI only. Project attribution was not stored historically."""
+    """Compare only explicitly attributed OpenAI usage in the same project and UTC interval."""
+    project = settings.OPENAI_USAGE_PROJECT_ID.strip()
+    if not project:
+        return {"status": "scope_unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
     lower = datetime.combine(start, time.min, UTC)
     upper = datetime.combine(end + timedelta(days=1), time.min, UTC)
     try:
@@ -145,22 +165,27 @@ async def local_comparison(start, end):
             async with neo4j_client.driver.session() as session:
                 first = await (await session.run("""
                     MATCH (u:AiUsage) WHERE u.provider = 'openai' AND u.status <> 'rejected'
+                    AND u.project_id = $project
                     RETURN min(u.created_at) AS trackedFrom
-                """)).single()
+                """, project=project)).single()
                 tracked = first["trackedFrom"] if first else None
-                if tracked is None:
-                    return {"status": "no_records", "trackedFrom": None, "local": None, "differenceUsd": None}
                 tracked = tracked.to_native() if hasattr(tracked, "to_native") else tracked
-                row = await (await session.run("""
+                rows = await (await session.run("""
                     MATCH (u:AiUsage) WHERE u.provider = 'openai' AND u.status <> 'rejected'
                     AND u.created_at >= $start AND u.created_at < $end
-                    RETURN sum(u.cost_nanos) AS cost, count(u) AS calls,
+                    RETURN u.project_id AS projectId, sum(u.cost_nanos) AS cost, count(u) AS calls,
                         count(u) - count(u.cost_nanos) AS unknownCalls,
                         sum(u.input_tokens) AS inputTokens, sum(u.cached_input_tokens) AS cachedInputTokens,
                         sum(u.output_tokens) AS outputTokens
-                """, start=lower, end=upper)).single()
-                local = {key: row[key] or 0 for key in ("calls", "unknownCalls", "inputTokens", "cachedInputTokens", "outputTokens")}
-                local["costUsd"] = Decimal(row["cost"] or 0) / 1_000_000_000
+                """, start=lower, end=upper)).data()
+                # Legacy records have no proven project; never assign them to today's project.
+                if any(row["projectId"] != project for row in rows):
+                    return {"status": "scope_unavailable", "trackedFrom": tracked, "local": None, "differenceUsd": None}
+                if tracked is None:
+                    return {"status": "no_records", "trackedFrom": None, "local": None, "differenceUsd": None}
+                row = next((row for row in rows if row["projectId"] == project), {})
+                local = {key: row.get(key) or 0 for key in ("calls", "unknownCalls", "inputTokens", "cachedInputTokens", "outputTokens")}
+                local["costUsd"] = Decimal(row.get("cost") or 0) / 1_000_000_000
                 local["totalTokens"] = local["inputTokens"] + local["outputTokens"]
                 status = "before_tracking" if lower < tracked else "unknown_cost" if local["unknownCalls"] else "available"
                 return {"status": status, "trackedFrom": tracked, "local": local, "differenceUsd": None}
