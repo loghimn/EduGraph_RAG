@@ -18,7 +18,7 @@ DAY = int(datetime(2026, 12, 10, tzinfo=UTC).timestamp())
 
 
 @pytest.fixture(autouse=True)
-def configuration(monkeypatch):
+def configuration(monkeypatch, tmp_path):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -28,6 +28,7 @@ def configuration(monkeypatch):
     monkeypatch.setattr(reports.settings, "OPENAI_USAGE_PROJECT_ID", "proj_test")
     monkeypatch.setattr(reports, "_cache", {})
     monkeypatch.setattr(reports, "_inflight", {})
+    monkeypatch.setattr(reports.settings, "RAW_DATA_DIR", str(tmp_path))
 
 
 def mock_http(monkeypatch, handler):

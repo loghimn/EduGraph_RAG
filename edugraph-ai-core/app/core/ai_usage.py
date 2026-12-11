@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from app.config import settings
 from app.db.neo4j_client import neo4j_client
+from app.core import usage_outbox
 
 logger = logging.getLogger(__name__)
 REPORT_ZONE = timezone(timedelta(hours=7), "Asia/Ho_Chi_Minh")
@@ -106,15 +107,39 @@ async def init_usage_schema():
 
 
 async def _write(statement: str, **parameters):
+    sequence = usage_outbox.enqueue(statement, parameters)
+    if await _send(statement, parameters):
+        usage_outbox.acknowledge(parameters["id"], sequence)
+
+
+async def _send(statement, parameters):
     driver = neo4j_client.driver
     if driver is None:
         logger.warning("AI usage could not be stored because Neo4j is disconnected")
-        return
+        return False
     try:
         async with asyncio.timeout(3):
             await driver.execute_query(statement, parameters_=parameters)
+        return True
     except Exception:
         logger.exception("Could not persist AI usage call %s", parameters["id"])
+        return False
+
+
+async def retry_usage_writes():
+    for sequence, statement, parameters in usage_outbox.pending():
+        if not await _send(statement, parameters):
+            break
+        usage_outbox.acknowledge(parameters["id"], sequence)
+
+
+async def usage_retry_worker():
+    while True:
+        try:
+            await retry_usage_writes()
+        except Exception:
+            logger.exception("Could not replay pending AI usage events")
+        await asyncio.sleep(5)
 
 
 @dataclass(frozen=True)
@@ -150,4 +175,5 @@ class UsageCall:
     async def reject_if_unbilled(self, error: Exception):
         status = getattr(error, "status_code", None)
         if status in (400, 401, 403, 404, 422, 429):
-            await _write("MATCH (u:AiUsage {id: $id}) SET u.status = 'rejected'", id=self.id)
+            await _write("MERGE (u:AiUsage {id: $id}) SET u += $fields", id=self.id,
+                         fields=self.fields | {"status": "rejected"})

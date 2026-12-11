@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from app.config import settings
 from app.db.neo4j_client import neo4j_client
 from app.core.document_tasks import gather_owned
+from app.core import usage_outbox
 
 UTC = timezone.utc
 _cache: dict = {}
@@ -161,6 +162,8 @@ async def local_comparison(start, end):
     lower = datetime.combine(start, time.min, UTC)
     upper = datetime.combine(end + timedelta(days=1), time.min, UTC)
     try:
+        if usage_outbox.has_pending(lower, upper):
+            return {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
         async with asyncio.timeout(3):
             async with neo4j_client.driver.session() as session:
                 first = await (await session.run("""
