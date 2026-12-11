@@ -1,7 +1,7 @@
 from pathlib import Path
 from decimal import Decimal
 from typing import Literal
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -17,6 +17,8 @@ class Settings(BaseSettings):
 
     # LLM Keys
     OPENAI_API_KEY: str = ""
+    OPENAI_ADMIN_KEY: SecretStr = SecretStr("")
+    OPENAI_USAGE_PROJECT_ID: str = ""
     GEMINI_API_KEY: str = ""
     GEMINI_API_KEYS: str = ""
     INTERNAL_API_KEY: str = Field(min_length=1)

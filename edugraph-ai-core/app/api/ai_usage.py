@@ -55,6 +55,10 @@ BY_DATE = """
     AND ($feature IS NULL OR coalesce(u.feature, 'unknown') = $feature)
 """
 DAILY = BY_DATE + ENRICH + " RETURN u.day AS day, " + MEASURES
+FEATURE_TOTALS = BY_DATE + ENRICH + """
+    RETURN coalesce(u.feature, 'unknown') AS feature, """ + MEASURES + """
+    ORDER BY cost DESC, feature
+"""
 ACCOUNTS = BY_DATE + ENRICH + """
     RETURN u.user_id AS userId, coalesce(u.feature, 'unknown') AS feature, """ + MEASURES + """
     ORDER BY cost DESC, calls DESC, userId, feature
@@ -184,7 +188,8 @@ async def _report_rows(tx, ranges, start, end, account_page, session_page, sessi
     accounts = await query(ACCOUNTS, start, end, offset=account_page * PAGE_SIZE, limit=PAGE_SIZE + 1)
     sessions = await query(SESSIONS, start, end, offset=session_page * PAGE_SIZE, limit=PAGE_SIZE + 1, user=session_user)
     documents = await query(DOCUMENTS, start, end, offset=document_page * PAGE_SIZE, limit=PAGE_SIZE + 1, user=document_user)
-    return daily, accounts, sessions, documents
+    features = await query(FEATURE_TOTALS, start, end)
+    return daily, accounts, sessions, documents, features
 
 
 @router.get("/internal/ai-usage")
@@ -212,7 +217,7 @@ async def ai_usage_report(
     current, previous = comparison_ranges(end, compare)
     ranges = {(start, end), (month, today), current, previous}
     async with neo4j_client.driver.session() as db:
-        daily, accounts, sessions, documents = await db.execute_read(
+        daily, accounts, sessions, documents, features = await db.execute_read(
             _report_rows, ranges, start, end, accounts_page, sessions_page, session_user, feature, documents_page, document_user,
         )
     return {
@@ -224,4 +229,5 @@ async def ai_usage_report(
         "previous": {"from": previous[0], "to": previous[1], **totals(daily, *previous)},
         "accounts": grouped_page(accounts), "sessions": grouped_page(sessions),
         "documents": grouped_page(documents),
+        "features": [{"feature": row["feature"], **aggregate([row])} for row in features],
     }

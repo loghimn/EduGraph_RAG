@@ -91,3 +91,6 @@ app.include_router(graph_editor_router)
 
 from app.api.ai_usage import router as ai_usage_router
 app.include_router(ai_usage_router)
+
+from app.api.openai_reports import router as openai_reports_router
+app.include_router(openai_reports_router)

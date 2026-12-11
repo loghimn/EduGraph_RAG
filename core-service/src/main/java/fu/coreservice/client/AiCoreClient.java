@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import fu.coreservice.config.AiCoreProperties;
 import fu.coreservice.dto.admin.AdminAiUsageResponse;
+import fu.coreservice.dto.admin.OpenAiReportResponse;
 import fu.coreservice.dto.ai.AiChatRequest;
 import fu.coreservice.dto.ai.AiDocumentStatusResponse;
 import fu.coreservice.dto.ai.AiIngestRequest;
@@ -108,6 +109,19 @@ public class AiCoreClient {
             throw toAiCoreException(e.getStatusCode().value(), e.getResponseBodyAsString());
         } catch (RestClientException e) {
             throw unavailable(String.valueOf(documentId), e);
+        }
+    }
+
+    public OpenAiReportResponse getOpenAiReport(LocalDate start, LocalDate end, boolean refresh) {
+        try {
+            return restClient.get().uri(uri -> uri.path("/internal/openai-reports")
+                    .queryParamIfPresent("start", Optional.ofNullable(start))
+                    .queryParamIfPresent("end", Optional.ofNullable(end))
+                    .queryParam("refresh", refresh).build()).retrieve().body(OpenAiReportResponse.class);
+        } catch (RestClientResponseException e) {
+            throw toAiCoreException(e.getStatusCode().value(), e.getResponseBodyAsString());
+        } catch (RestClientException e) {
+            throw unavailable("openai-reports", e);
         }
     }
 

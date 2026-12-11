@@ -33,6 +33,24 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class AiCoreClientTest {
+    @Test void openAiReportForwardsDatesAndRefreshWithoutSendingAnAdminKeyFromJava() {
+        server.expect(requestTo("http://localhost:8082/internal/openai-reports?start=2026-12-10&end=2026-12-10&refresh=true"))
+                .andExpect(method(HttpMethod.GET)).andExpect(header("X-Internal-Key", "test-key"))
+                .andRespond(withSuccess("""
+                    {"source":"openai","projectId":"proj_test","start":"2026-12-10","end":"2026-12-10",
+                     "timezone":"UTC","fetchedAt":"2026-12-11T12:00:00Z",
+                     "totals":{"costUsd":0.123456789,"inputTokens":100,"cachedInputTokens":30,
+                         "outputTokens":20,"totalTokens":120,"calls":2},
+                     "series":[],"models":[],"costItems":[],
+                     "comparison":{"status":"before_tracking","trackedFrom":null,"local":null,"differenceUsd":null}}
+                    """, MediaType.APPLICATION_JSON));
+        var result = client.getOpenAiReport(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 10), true);
+        assertThat(result.projectId()).isEqualTo("proj_test");
+        assertThat(result.totals().costUsd()).isEqualByComparingTo("0.123456789");
+        assertThat(result.totals().totalTokens()).isEqualTo(120);
+        assertThat(result.comparison().differenceUsd()).isNull();
+        server.verify();
+    }
 
     @Test
     void publishesReviewedDifficultyIncludingExplicitUnratedValue() throws Exception {

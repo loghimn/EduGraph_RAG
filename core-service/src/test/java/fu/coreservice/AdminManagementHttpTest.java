@@ -3,6 +3,7 @@ package fu.coreservice;
 import com.fasterxml.jackson.databind.*;
 import fu.coreservice.client.AiCoreClient;
 import fu.coreservice.dto.admin.AdminAiUsageResponse;
+import fu.coreservice.dto.admin.OpenAiReportResponse;
 import fu.coreservice.dto.admin.UpdateAdminUserRequest;
 import fu.coreservice.entity.*;
 import fu.coreservice.exception.AppException;
@@ -34,6 +35,25 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @TestPropertySource(locations = "classpath:application-context-test.properties", properties = "DB_URL=jdbc:h2:mem:admin-management-http;MODE=PostgreSQL;DB_CLOSE_DELAY=-1")
 class AdminManagementHttpTest {
+    @Test void openAiReportsRequireAdminAndReturnProjectScopedData() throws Exception {
+        var student = seed(UserRole.STUDENT);
+        var date = LocalDate.of(2026, 12, 10);
+        var totals = new OpenAiReportResponse.Metrics(new BigDecimal("0.123456789"), 100, 30, 20, 120, 2, 0L);
+        when(ai.getOpenAiReport(date, date, false)).thenReturn(new OpenAiReportResponse(
+                "openai", "proj_test", date, date, "UTC", java.time.OffsetDateTime.parse("2026-12-11T12:00:00Z"),
+                totals, List.of(), List.of(), List.of(),
+                new OpenAiReportResponse.Comparison("before_tracking", null, null, null)));
+        var path = "/api/admin/openai-reports";
+        send(get(path), null, null, 401);
+        send(get(path), login(student.getEmail()).path("accessToken").asText(), null, 403);
+        var data = send(get(path).param("start", date.toString()).param("end", date.toString()), token, null, 200).path("data");
+        assertThat(data.path("source").asText()).isEqualTo("openai");
+        assertThat(data.path("projectId").asText()).isEqualTo("proj_test");
+        assertThat(data.path("totals").path("totalTokens").asLong()).isEqualTo(120);
+        assertThat(data.path("totals").path("costUsd").decimalValue()).isEqualByComparingTo("0.123456789");
+        assertThat(data.path("comparison").path("status").asText()).isEqualTo("before_tracking");
+        assertThat(data.toString()).doesNotContain("OPENAI_ADMIN_KEY", "Authorization", "Bearer");
+    }
     @Autowired WebApplicationContext context;
     @Autowired UserRepository users;
     @Autowired UserSessionRepository sessions;
@@ -103,7 +123,8 @@ class AdminManagementHttpTest {
                 cost, 2, 1, tokens, costs, document.getDocumentId().toString(), null, null);
         var docPage = new AdminAiUsageResponse.Page(List.of(docRow), true);
         when(ai.getAiUsage(date, date, "day", "month", 0, 0, null, "chat", 3, student.getUserId())).thenReturn(
-                new AdminAiUsageResponse(date, date, date, totals, totals, totals, List.of(), null, null, page, page, docPage));
+                new AdminAiUsageResponse(date, date, date, totals, totals, totals, List.of(), null, null, page, page, docPage,
+                        List.of(new AdminAiUsageResponse.Feature("chat", cost, 2, 1, tokens, costs))));
         String path = "/api/admin/ai-usage";
         send(get(path), null, null, 401);
         send(get(path), studentToken, null, 403);
@@ -112,6 +133,8 @@ class AdminManagementHttpTest {
         assertThat(report.path("start").asText()).isEqualTo("2026-01-15");
         assertThat(report.path("accounts").path("items").get(0).path("username").asText()).isEqualTo(student.getUsername());
         assertThat(report.path("accounts").path("items").get(0).path("feature").asText()).isEqualTo("chat");
+        assertThat(report.path("features").get(0).path("feature").asText()).isEqualTo("chat");
+        assertThat(report.path("features").get(0).path("costUsd").decimalValue()).isEqualByComparingTo(cost);
         assertThat(report.path("sessions").path("items").get(0).path("sessionId").asText()).isEqualTo(chatSession.getSessionId().toString());
         assertThat(report.path("sessions").path("items").get(0).path("sessionTitle").asText()).isEqualTo("Session management overview");
         var docItem = report.path("documents").path("items").get(0);

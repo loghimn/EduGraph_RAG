@@ -210,6 +210,8 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
         ],
         [{"cost": 2_000_000, "calls": 2, "unknown": 1, "userId": "12", "sessionId": "18"}],
         [{"cost": 2_000_000, "calls": 2, "unknown": 1, "userId": "12", "documentId": "101"}],
+        [{"cost": 2_000_000, "calls": 1, "unknown": 0, "feature": "chat"},
+         {"cost": 0, "calls": 1, "unknown": 1, "feature": "document_ingestion"}],
     ))
 
     @asynccontextmanager
@@ -239,6 +241,8 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
     ]
     assert report["sessions"]["items"][0]["sessionId"] == "18"
     assert report["documents"]["items"][0]["documentId"] == "101"
+    assert [(row["feature"], row["costUsd"]) for row in report["features"]] == [("chat", 0.002), ("document_ingestion", 0)]
+    assert sum(row["calls"] for row in report["features"]) == report["selected"]["calls"]
     assert rows.await_args.args[-6:] == (1, 2, "12", None, 3, "13")
 
 
@@ -248,9 +252,9 @@ async def test_task_filter_applies_to_totals_and_both_paginated_tables():
     first, last = date(2026, 1, 1), date(2026, 1, 15)
     await reports._report_rows(tx, {(first, last)}, first, last, 1, 2, "12", "chat", 3, "13")
 
-    daily, accounts, sessions, documents = tx.run.await_args_list
-    assert all(query.kwargs["feature"] == "chat" for query in (daily, accounts, sessions, documents))
-    assert all("$feature" in query.args[0] for query in (daily, accounts, sessions, documents))
+    daily, accounts, sessions, documents, features = tx.run.await_args_list
+    assert all(query.kwargs["feature"] == "chat" for query in (daily, accounts, sessions, documents, features))
+    assert all("$feature" in query.args[0] for query in (daily, accounts, sessions, documents, features))
     assert accounts.kwargs["offset"] == 20
     assert sessions.kwargs["offset"] == 40
     assert sessions.kwargs["user"] == "12"
@@ -260,3 +264,5 @@ async def test_task_filter_applies_to_totals_and_both_paginated_tables():
     assert "user" not in accounts.kwargs and "user" not in daily.kwargs
     assert "u.document_id AS documentId" in documents.args[0]
     assert "u.feature IN ['document_ingestion', 'document_review']" in documents.args[0]
+    assert "SKIP" not in features.args[0] and "LIMIT" not in features.args[0]
+    assert "user" not in features.kwargs and "offset" not in features.kwargs
