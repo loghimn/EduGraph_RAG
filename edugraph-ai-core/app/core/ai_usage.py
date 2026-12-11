@@ -13,6 +13,7 @@ from uuid import uuid4
 from app.config import settings
 from app.db.neo4j_client import neo4j_client
 from app.core import usage_outbox
+from app.core.document_tasks import to_thread_owned
 
 logger = logging.getLogger(__name__)
 REPORT_ZONE = timezone(timedelta(hours=7), "Asia/Ho_Chi_Minh")
@@ -107,9 +108,9 @@ async def init_usage_schema():
 
 
 async def _write(statement: str, **parameters):
-    sequence = usage_outbox.enqueue(statement, parameters)
+    sequence = await to_thread_owned(usage_outbox.enqueue, statement, parameters)
     if await _send(statement, parameters):
-        usage_outbox.acknowledge(parameters["id"], sequence)
+        await to_thread_owned(usage_outbox.acknowledge, parameters["id"], sequence)
 
 
 async def _send(statement, parameters):
@@ -127,10 +128,10 @@ async def _send(statement, parameters):
 
 
 async def retry_usage_writes():
-    for sequence, statement, parameters in usage_outbox.pending():
+    for sequence, statement, parameters in await to_thread_owned(usage_outbox.pending):
         if not await _send(statement, parameters):
             break
-        usage_outbox.acknowledge(parameters["id"], sequence)
+        await to_thread_owned(usage_outbox.acknowledge, parameters["id"], sequence)
 
 
 async def usage_retry_worker():

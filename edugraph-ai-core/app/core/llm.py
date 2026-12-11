@@ -18,6 +18,15 @@ logger = logging.getLogger(__name__)
 llm_telemetry = []
 
 
+async def _record_completion(call, response):
+    try:
+        await call.complete(response)
+    except Exception:
+        # A successful provider response remains usable if local accounting fails.
+        # Do not remove outbox events: already-enqueued writes must remain retryable.
+        logger.exception("Could not record completion usage for call %s", call.id)
+
+
 def estimate_request_tokens(prompt: str, json_mode: bool = False) -> int:
     """Use the same input/output reservation for batching and rate limiting."""
     output_tokens = settings.LLM_JSON_MAX_OUTPUT_TOKENS if json_mode else 900
@@ -134,7 +143,7 @@ class LLMClient:
             raise
             
         parsed = raw_response.parse()
-        await call.complete(parsed)
+        await _record_completion(call, parsed)
         choice = parsed.choices[0]
         content = choice.message.content or ""
         finish_reason = getattr(choice, 'finish_reason', 'unknown')
@@ -323,7 +332,7 @@ class LLMClient:
         try:
             while True:
                 if getattr(chunk, "usage", None) is not None:
-                    await call.complete(chunk)
+                    await _record_completion(call, chunk)
                 if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
                     yield chunk.choices[0].delta.content
                 try:
