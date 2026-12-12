@@ -168,11 +168,12 @@ async def local_comparison(start, end):
         async with asyncio.timeout(COMPARISON_TIMEOUT):
             # This read can safely finish in its thread after cancellation: it
             # neither acknowledges events nor sends anything to Neo4j.
-            if (
-                has_pending_writes_between(lower, upper)
-                or await asyncio.to_thread(usage_outbox.has_pending, lower, upper, timeout=OUTBOX_LOCK_TIMEOUT)
-                or has_pending_writes_between(lower, upper)
-            ):
+            if has_pending_writes_between(lower, upper):
+                return {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
+            before_generation, before_pending = await asyncio.to_thread(
+                usage_outbox.sync_state, [(lower, upper)], timeout=OUTBOX_LOCK_TIMEOUT,
+            )
+            if before_pending or has_pending_writes_between(lower, upper):
                 return {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
             async with neo4j_client.driver.session() as session:
                 first = await (await session.run("""
@@ -190,7 +191,10 @@ async def local_comparison(start, end):
                         sum(u.input_tokens) AS inputTokens, sum(u.cached_input_tokens) AS cachedInputTokens,
                         sum(u.output_tokens) AS outputTokens
                 """, start=lower, end=upper)).data()
-                if has_pending_writes_between(lower, upper):
+                after_generation, after_pending = await asyncio.to_thread(
+                    usage_outbox.sync_state, [(lower, upper)], timeout=OUTBOX_LOCK_TIMEOUT,
+                )
+                if after_pending or after_generation != before_generation or has_pending_writes_between(lower, upper):
                     return {"status": "unavailable", "trackedFrom": tracked, "local": None, "differenceUsd": None}
                 # Legacy records have no proven project; never assign them to today's project.
                 if any(row["projectId"] != project for row in rows):

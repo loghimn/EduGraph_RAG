@@ -156,7 +156,7 @@ async def test_comparison_is_unavailable_until_pending_interval_recovers(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["enqueue", "acknowledge", "pending", "has_pending"])
+@pytest.mark.parametrize("operation", ["enqueue", "acknowledge", "pending", "sync_state"])
 async def test_outbox_disk_waits_leave_event_loop_responsive(monkeypatch, operation):
     loop = asyncio.get_running_loop()
     event_loop_thread = threading.get_ident()
@@ -825,3 +825,65 @@ async def test_direct_snapshot_preserves_result_error_and_cancellation(monkeypat
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_other_snapshots_after_a_direct_write_fails(monkeypatch, caplog):
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=False))
+    failing_call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    await ai_usage.drain_usage_writes()
+    enqueue = usage_outbox.enqueue
+    release_start, start_entered = threading.Event(), threading.Event()
+    release_failure, failure_entered = threading.Event(), threading.Event()
+    error = sqlite3.OperationalError("disk full for one completion")
+
+    def store(statement, parameters):
+        if parameters["id"] == failing_call.id and parameters["fields"]["status"] == "priced":
+            failure_entered.set()
+            assert release_failure.wait(3)
+            raise error
+        if parameters["id"] != failing_call.id and parameters["fields"]["status"] == "unknown":
+            start_entered.set()
+            assert release_start.wait(3)
+        return enqueue(statement, parameters)
+
+    drain_entered = asyncio.Event()
+    original_drain = ai_usage.drain_usage_writes
+
+    async def drain():
+        drain_entered.set()
+        await original_drain()
+
+    monkeypatch.setattr(usage_outbox, "enqueue", store)
+    monkeypatch.setattr(ai_usage, "drain_usage_writes", drain)
+    monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 0.01)
+    direct = shutdown = None
+    tasks = []
+    try:
+        waiting_call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+        assert await asyncio.to_thread(start_entered.wait, 1)
+        await waiting_call.complete(response())  # Deferred behind the blocked start.
+        direct = asyncio.create_task(failing_call.complete(response()))
+        assert await asyncio.to_thread(failure_entered.wait, 1)
+        tasks = list(ai_usage._pending_writes)
+        shutdown = asyncio.create_task(ai_usage.shutdown_usage(None, timeout=1))
+        await asyncio.wait_for(drain_entered.wait(), 1)
+        release_failure.set()
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            await direct
+        assert caught.value is error  # The original caller still receives its failure.
+        done, _ = await asyncio.wait({shutdown}, timeout=0.05)
+        assert not done  # A single failure must not end the shutdown drain early.
+        assert "Usage write failed during drain" in caplog.text
+        release_start.set()
+        await asyncio.wait_for(shutdown, 2)
+        assert not waiting_call._deferred_write.cancelled()
+        completed = [params["fields"] for _, _, params in usage_outbox.pending()
+                     if params["id"] == waiting_call.id and params["fields"]["status"] == "priced"]
+        assert len(completed) == 1
+        assert completed[0]["cost_nanos"] == 16500
+        assert completed[0]["output_tokens"] == 2
+    finally:
+        release_failure.set()
+        release_start.set()
+        await asyncio.gather(*(tasks + [task for task in (direct, shutdown) if task is not None]), return_exceptions=True)

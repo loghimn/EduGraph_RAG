@@ -300,7 +300,8 @@ async def test_cancelled_waiter_does_not_cancel_shared_fetch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stalled_outbox_comparison_keeps_successful_provider_report_within_budget(monkeypatch):
+@pytest.mark.parametrize("stalled_observation", [1, 2])
+async def test_stalled_outbox_comparison_keeps_successful_provider_report_within_budget(monkeypatch, stalled_observation):
     import threading
     from app.api import openai_reports as routes
 
@@ -313,22 +314,35 @@ async def test_stalled_outbox_comparison_keeps_successful_provider_report_within
         await asyncio.sleep(0.15)
         return provider
 
-    def stalled_check(lower, upper, *, timeout):
+    checks = 0
+
+    def stalled_check(intervals, *, timeout):
+        nonlocal checks
+        checks += 1
         assert timeout == reports.OUTBOX_LOCK_TIMEOUT
-        assert lower == datetime(2026, 12, 10, tzinfo=UTC)
-        assert upper == datetime(2026, 12, 11, tzinfo=UTC)
+        assert intervals == [(datetime(2026, 12, 10, tzinfo=UTC), datetime(2026, 12, 11, tzinfo=UTC))]
+        if checks != stalled_observation:
+            return 0, False
         started.set()
         try:
             assert release.wait(3), "test did not release outbox read"
-            return False
+            return 0, False
         finally:
             finished.set()
 
     monkeypatch.setattr(reports, "provider_report", slow_success)
     monkeypatch.setattr(reports, "COMPARISON_TIMEOUT", 0.1)
-    monkeypatch.setattr(reports.usage_outbox, "has_pending", stalled_check)
-    session = SimpleNamespace(session=lambda: pytest.fail("comparison must not query Neo4j after timeout"))
-    monkeypatch.setattr(reports.neo4j_client, "driver", session)
+    monkeypatch.setattr(reports.usage_outbox, "sync_state", stalled_check)
+    run = AsyncMock(side_effect=[
+        SimpleNamespace(single=AsyncMock(return_value={"trackedFrom": datetime(2026, 12, 1, tzinfo=UTC)})),
+        SimpleNamespace(data=AsyncMock(return_value=[{"projectId": "proj_test", "cost": 100000000, "calls": 1, "unknownCalls": 0}])),
+    ])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(run=run)
+
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
     try:
         # Simulate a provider fetch using most of the route's overall budget.
         # The optional comparison must not drain its stalled disk thread.
@@ -342,6 +356,7 @@ async def test_stalled_outbox_comparison_keeps_successful_provider_report_within
         release.set()
         assert await asyncio.to_thread(finished.wait, 1)
     await asyncio.sleep(0)  # The abandoned read cannot resume the Neo4j comparison.
+    assert run.await_count == (0 if stalled_observation == 1 else 2)
 
 
 @pytest.mark.asyncio
@@ -469,3 +484,68 @@ async def test_slow_start_enqueue_cannot_produce_an_available_local_difference(m
     finally:
         release.set()
         await asyncio.wait_for(ai_usage.drain_usage_writes(), 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_state", ["pending", "acknowledged", "idle"])
+async def test_comparison_rechecks_durable_state_after_graph_read(monkeypatch, write_state):
+    from app.core import ai_usage, usage_outbox
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 10, 18, tzinfo=UTC).astimezone(tz or UTC)
+
+    monkeypatch.setattr(ai_usage, "datetime", Clock)
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+    original = usage_outbox.sync_state
+    observations = []
+
+    def observe(*args, **kwargs):
+        state = original(*args, **kwargs)
+        observations.append(state)
+        return state
+
+    async def data():
+        # These measures were observed before the new call started. Its memory
+        # task finishes during the read, leaving either a durable event or only
+        # the durable sequence watermark after successful acknowledgement.
+        rows = [{"projectId": "proj_test", "cost": 100000000, "calls": 1, "unknownCalls": 0,
+                 "inputTokens": 10, "cachedInputTokens": 0, "outputTokens": 2}]
+        if write_state != "idle":
+            call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+            await ai_usage.drain_usage_writes()
+            if write_state == "acknowledged":
+                await call.complete(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2)))
+        assert not ai_usage.has_pending_writes_between(datetime(2026, 12, 10, tzinfo=UTC), datetime(2026, 12, 11, tzinfo=UTC))
+        assert bool(usage_outbox.pending()) == (write_state == "pending")
+        return rows
+
+    run = AsyncMock(side_effect=[
+        SimpleNamespace(single=AsyncMock(return_value={"trackedFrom": datetime(2026, 12, 1, tzinfo=UTC)})),
+        SimpleNamespace(data=data),
+    ])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(run=run)
+
+    provider = {"source": "openai", "totals": {"costUsd": Decimal("0.3")}, "series": [{"day": "2026-12-10", "calls": 2}]}
+    monkeypatch.setattr(usage_outbox, "sync_state", observe)
+    monkeypatch.setattr(reports, "provider_report", AsyncMock(return_value=provider))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    result = await reports.report(date(2026, 12, 10), date(2026, 12, 10))
+    assert result["totals"] == provider["totals"]
+    assert result["series"] == provider["series"]
+    assert len(observations) == 2
+    assert observations[0] == (0, False)
+    if write_state == "idle":
+        assert observations[1] == observations[0]
+        assert result["comparison"]["status"] == "available"
+        assert result["comparison"]["differenceUsd"] == Decimal("0.2")
+    else:
+        assert observations[1][0] > observations[0][0]
+        assert observations[1][1] == (write_state == "pending")
+        assert result["comparison"]["status"] == "unavailable"
+        assert result["comparison"]["local"] is None
+        assert result["comparison"]["differenceUsd"] is None

@@ -143,8 +143,15 @@ def has_pending_writes_between(start, end):
 async def drain_usage_writes():
     # Finish disk enqueues and their deferred snapshots on shutdown, leaving
     # committed events available for replay on the next startup.
+    def finished(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Usage write failed during drain: %s", task.get_name(), exc_info=error)
+
     while _pending_writes:
-        await asyncio.gather(*list(_pending_writes))
+        tasks = list(_pending_writes)
+        for task in tasks:
+            task.add_done_callback(finished)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def shutdown_usage(worker, timeout=5.0):
