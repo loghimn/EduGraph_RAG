@@ -580,7 +580,7 @@ async def test_slow_sqlite_does_not_delay_stream_dispatch_first_tokens_or_fallba
         assert fallback.await_count == int(use_fallback)
         send.assert_not_awaited()
         today = datetime.now(ai_usage.REPORT_ZONE).date()
-        assert await reports.usage_sync_status({(today, today)}) == "syncing"
+        assert await reports.usage_sync_status({(today, today)}) == ("syncing", None)
     finally:
         release.set()
         await asyncio.wait_for(ai_usage.drain_usage_writes(), 3)
@@ -712,3 +712,116 @@ async def test_shutdown_abandons_slow_enqueue_without_sending_deferred_snapshots
     send.assert_not_awaited()
     # The committed start was never acknowledged, so it can be replayed on restart.
     assert [params["id"] for _, _, params in usage_outbox.pending()] == [call.id]
+
+
+def test_sync_watermark_survives_acknowledge_and_reload():
+    lower = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    upper = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    intervals = [(lower, upper)]
+    assert usage_outbox.sync_state(intervals) == (0, False)
+    parameters = {"id": "watermark-call", "fields": {"created_at": lower, "status": "unknown"}}
+    first = usage_outbox.enqueue(ai_usage.START_USAGE, parameters)
+    assert usage_outbox.sync_state(intervals) == (first, True)
+    usage_outbox.acknowledge(parameters["id"], first)
+    importlib.reload(usage_outbox)
+    assert usage_outbox.pending() == []
+    assert usage_outbox.sync_state(intervals) == (first, False)
+    second = usage_outbox.enqueue(ai_usage.UPDATE_USAGE, parameters)
+    assert second > first
+    usage_outbox.acknowledge(parameters["id"], second)
+    assert usage_outbox.sync_state(intervals) == (second, False)
+
+
+@pytest.mark.asyncio
+async def test_direct_completion_is_pending_before_sqlite_commit_and_keeps_report_provisional(monkeypatch):
+    from contextlib import asynccontextmanager
+    from datetime import date
+    from app.api import ai_usage as reports
+
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    await ai_usage.drain_usage_writes()
+    await ai_usage.retry_usage_writes()
+    assert call._start_write.done()
+    assert usage_outbox.pending() == []
+    day = date.fromisoformat(call.fields["day"])
+    intervals = [(datetime.combine(day, datetime.min.time(), ai_usage.REPORT_ZONE).astimezone(timezone.utc),
+                  datetime.combine(day + reports.DAY, datetime.min.time(), ai_usage.REPORT_ZONE).astimezone(timezone.utc))]
+    generation = usage_outbox.sync_state(intervals)[0]
+    release, started = threading.Event(), threading.Event()
+    enqueue = usage_outbox.enqueue
+
+    def stalled_enqueue(*args):
+        started.set()
+        assert release.wait(3), "test did not release completion enqueue"
+        return enqueue(*args)
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute_read=AsyncMock(return_value=(
+            {day: {"cost": 0, "calls": 1, "unknown": 1}}, [], [], [], [],
+        )))
+
+    monkeypatch.setattr(usage_outbox, "enqueue", stalled_enqueue)
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    completion = asyncio.create_task(call.complete(response()))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        # SQLite and its durable watermark have not changed yet.
+        assert usage_outbox.sync_state(intervals) == (generation, False)
+        assert ai_usage.has_pending_writes({(day, day)})
+        report = await reports.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY, start=day, end=day)
+        assert report["sync"] == {"status": "syncing", "retryAfterSeconds": 5}
+        assert report["selected"]["unknownCalls"] == 1
+        assert not completion.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(completion, 2)
+    assert not ai_usage.has_pending_writes({(day, day)})
+    assert usage_outbox.pending() == []
+    status, after_generation = await reports.usage_sync_status({(day, day)})
+    assert status == "complete"
+    assert after_generation > generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
+async def test_direct_snapshot_preserves_result_error_and_cancellation(monkeypatch, outcome):
+    from datetime import date
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    fields = {"day": "2026-01-01", "status": "priced"}
+    marker = object()
+    error = sqlite3.OperationalError("disk full")
+
+    async def write(*args, **kwargs):
+        # Registration must precede the write coroutine's first await.
+        assert ai_usage._pending_writes[asyncio.current_task()] is fields
+        entered.set()
+        await release.wait()
+        if outcome == "error":
+            raise error
+        return marker
+
+    monkeypatch.setattr(ai_usage, "_write", write)
+    call = ai_usage.UsageCall("direct-call", "openai", "model", fields)
+    task = asyncio.create_task(call._write_snapshot(fields))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert ai_usage.has_pending_writes({(date(2026, 1, 1), date(2026, 1, 1))})
+        if outcome == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            if outcome == "error":
+                with pytest.raises(sqlite3.OperationalError) as caught:
+                    await task
+                assert caught.value is error
+            else:
+                assert await task is marker
+        assert not ai_usage.has_pending_writes({(date(2026, 1, 1), date(2026, 1, 1))})
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

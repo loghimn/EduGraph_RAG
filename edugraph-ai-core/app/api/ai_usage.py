@@ -14,7 +14,9 @@ from app.db.neo4j_client import neo4j_client
 
 router = APIRouter()
 DAY = timedelta(days=1)
-PAGE_SIZE = 20
+PAGE_SIZE = 5
+METRICS = ("input", "cached", "output", "unknown_tokens", "input_cost", "cached_cost", "output_cost", "unknown_breakdown")
+MEASURE_KEYS = ("cost", "calls", "unknown", *METRICS)
 Period = Literal["week", "month", "quarter", "year"]
 Grain = Literal["day", "week", "month", "quarter", "year"]
 UsageFeature = Literal["chat", "document_ingestion", "document_review", "learning_path", "prerequisites", "system", "unknown"]
@@ -57,11 +59,47 @@ BY_DATE = """
     WHERE u.day >= $start AND u.day <= $end AND u.status <> 'rejected'
     AND ($feature IS NULL OR coalesce(u.feature, 'unknown') = $feature)
 """
-# Materialize measures at the shared grain before deriving any report view.
-DAILY = BY_DATE + ENRICH + """
-    RETURN u.day AS day, coalesce(u.feature, 'unknown') AS feature,
+# Freeze scalar measures once inside Neo4j. All rollups below reuse these maps,
+# rather than re-reading mutable AiUsage nodes in separate queries.
+OBSERVATIONS = "UNWIND $ranges AS bounds\n" + BY_DATE.replace("$start", "bounds.start").replace("$end", "bounds.end") + ENRICH + """
+    WITH u.day AS day, coalesce(u.feature, 'unknown') AS feature,
         u.user_id AS userId, u.session_id AS sessionId, u.document_id AS documentId,
-""" + MEASURES
+""" + MEASURES + """
+    WITH collect({""" + ", ".join(f"{key}: {key}" for key in ("day", "feature", "userId", "sessionId", "documentId", *MEASURE_KEYS)) + """}) AS observations
+"""
+
+
+def _rollup(name, fields, where="", offset=None):
+    grouping = ", ".join(f"o.{key} AS {key}" for key in fields)
+    measures = ", ".join(f"sum(o.{key}) AS {key}" for key in MEASURE_KEYS)
+    result_map = ", ".join(f"{key}: {key}" for key in (*fields, *MEASURE_KEYS))
+    pagination = f"ORDER BY {', '.join(fields)} SKIP ${offset} LIMIT $limit" if offset else ""
+    return f"""
+        CALL {{
+            WITH observations
+            UNWIND observations AS o
+            WITH o {where}
+            WITH {grouping}, {measures}
+            {pagination}
+            RETURN collect({{{result_map}}}) AS {name}
+        }}
+    """
+
+
+SELECTED = "WHERE o.day >= $start AND o.day <= $end"
+REPORT = (
+    OBSERVATIONS
+    + _rollup("daily", ("day", "feature"))
+    + _rollup("accounts", ("userId", "feature"), SELECTED, "account_offset")
+    + _rollup("sessions", ("sessionId", "userId"), SELECTED + """
+        AND o.sessionId IS NOT NULL AND ($session_user IS NULL OR o.userId = $session_user)
+    """, "session_offset")
+    + _rollup("documents", ("documentId", "userId"), SELECTED + """
+        AND o.feature IN ['document_ingestion', 'document_review']
+        AND ($document_user IS NULL OR o.userId = $document_user)
+    """, "document_offset")
+    + "RETURN daily, accounts, sessions, documents"
+)
 
 
 def period_start(day: date, grain: Grain) -> date:
@@ -93,9 +131,6 @@ def comparison_ranges(end: date, period: Period):
     if end < shift_period(current_start, period, 1) - DAY:
         previous_end = min(previous_end, previous_start + (end - current_start))
     return (current_start, end), (previous_start, previous_end)
-
-
-METRICS = ("input", "cached", "output", "unknown_tokens", "input_cost", "cached_cost", "output_cost", "unknown_breakdown")
 
 
 def summarize(cost=0, calls=0, unknown=0, **metrics):
@@ -156,10 +191,6 @@ def grouped_page(rows):
 
 
 async def _report_rows(tx, ranges, start, end, account_page, session_page, session_user, feature, document_page=0, document_user=None):
-    async def query(statement, lower, upper):
-        result = await tx.run(statement, start=lower.isoformat(), end=upper.isoformat(), feature=feature)
-        return await result.data()
-
     # Avoid scanning intervening years when a historic filter and today's totals are requested.
     merged_ranges = []
     for lower, upper in sorted(ranges):
@@ -168,62 +199,55 @@ async def _report_rows(tx, ranges, start, end, account_page, session_page, sessi
         else:
             merged_ranges.append((lower, upper))
 
-    def accumulate(groups, identity, row):
-        measures = groups.setdefault(identity, dict.fromkeys(("cost", "calls", "unknown", *METRICS), 0))
+    async def query(statement, **parameters):
+        result = await tx.run(
+            statement, ranges=[{"start": lower.isoformat(), "end": upper.isoformat()} for lower, upper in merged_ranges],
+            start=start.isoformat(), end=end.isoformat(), feature=feature, **parameters,
+        )
+        return await result.single()
+
+    report = await query(
+        REPORT, account_offset=account_page * PAGE_SIZE, session_offset=session_page * PAGE_SIZE,
+        document_offset=document_page * PAGE_SIZE, limit=PAGE_SIZE + 1,
+        session_user=session_user, document_user=document_user,
+    )
+    daily, feature_rows = {}, {}
+    for row in report["daily"]:
+        day = date.fromisoformat(row["day"])
+        measures = daily.setdefault(day, dict.fromkeys(MEASURE_KEYS, 0))
         for key in measures:
             measures[key] += row.get(key, 0) or 0
-
-    def page(groups, fields, number):
-        # Match Cypher's ascending identity order, including nulls last.
-        identities = sorted(groups, key=lambda values: tuple((value is None, value or "") for value in values))
-        offset = number * PAGE_SIZE
-        return [
-            {**dict(zip(fields, identity)), **groups[identity]}
-            for identity in identities[offset:offset + PAGE_SIZE + 1]
-        ]
-
-    daily, feature_rows, account_rows, session_rows, document_rows = {}, {}, {}, {}, {}
-    for lower, upper in merged_ranges:
-        for row in await query(DAILY, lower, upper):
-            day = date.fromisoformat(row["day"])
-            accumulate(daily, day, row)
-            if not start <= day <= end:
-                continue
-            name, user = row["feature"], row.get("userId")
-            accumulate(feature_rows, name, row)
-            accumulate(account_rows, (user, name), row)
-            session = row.get("sessionId")
-            if session is not None and (session_user is None or user == session_user):
-                accumulate(session_rows, (session, user), row)
-            if name in ("document_ingestion", "document_review") and (document_user is None or user == document_user):
-                accumulate(document_rows, (row.get("documentId"), user), row)
-    accounts = page(account_rows, ("userId", "feature"), account_page)
-    sessions = page(session_rows, ("sessionId", "userId"), session_page)
-    documents = page(document_rows, ("documentId", "userId"), document_page)
-    features = [{"feature": name, **measures} for name, measures in feature_rows.items()]
+        if start <= day <= end:
+            feature_rows.setdefault(row["feature"], []).append(row)
+    features = [
+        {"feature": name, **{key: sum(row.get(key, 0) or 0 for row in rows) for key in MEASURE_KEYS}}
+        for name, rows in feature_rows.items()
+    ]
     features.sort(key=lambda row: (-row["cost"], row["feature"]))
+    accounts, sessions, documents = (report[key] for key in ("accounts", "sessions", "documents"))
     return daily, accounts, sessions, documents, features
 
 
 async def usage_sync_status(ranges):
-    def has_pending():
-        return any(
-            usage_outbox.has_pending(
+    def observe():
+        intervals = [
+            (
                 datetime.combine(lower, datetime.min.time(), REPORT_ZONE).astimezone(timezone.utc),
                 datetime.combine(upper + DAY, datetime.min.time(), REPORT_ZONE).astimezone(timezone.utc),
-                timeout=0.1,
             )
             for lower, upper in ranges
-        )
+        ]
+        return usage_outbox.sync_state(intervals, timeout=0.1)
 
     if has_pending_writes(ranges):
-        return "syncing"
+        return "syncing", None
     try:
         # A read-only check may finish in its thread after the budget expires.
         async with asyncio.timeout(0.5):
-            return "syncing" if await asyncio.to_thread(has_pending) else "complete"
+            generation, pending = await asyncio.to_thread(observe)
+            return ("syncing" if pending else "complete"), generation
     except Exception:
-        return "unavailable"
+        return "unavailable", None
 
 
 @router.get("/internal/ai-usage")
@@ -250,15 +274,16 @@ async def ai_usage_report(
     month = today.replace(day=1)
     current, previous = comparison_ranges(end, compare)
     ranges = {(start, end), (month, today), current, previous}
-    before_sync = await usage_sync_status(ranges)
+    before_sync, before_generation = await usage_sync_status(ranges)
     async with neo4j_client.driver.session() as db:
         daily, accounts, sessions, documents, features = await db.execute_read(
             _report_rows, ranges, start, end, accounts_page, sessions_page, session_user, feature, documents_page, document_user,
         )
     # Also catch writes queued while the Neo4j observations were being read.
-    after_sync = await usage_sync_status(ranges)
+    after_sync, after_generation = await usage_sync_status(ranges)
     # A queue drained during the query can still contain observations the query missed.
-    sync_status = ("syncing" if "syncing" in (before_sync, after_sync) else
+    changed = before_generation is not None and after_generation is not None and before_generation != after_generation
+    sync_status = ("syncing" if changed or "syncing" in (before_sync, after_sync) else
                    "unavailable" if "unavailable" in (before_sync, after_sync) else "complete")
     return {
         "generatedAt": datetime.now(timezone.utc),

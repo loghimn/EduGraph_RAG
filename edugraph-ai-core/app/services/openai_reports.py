@@ -11,6 +11,7 @@ from app.config import settings
 from app.db.neo4j_client import neo4j_client
 from app.core.document_tasks import gather_owned
 from app.core import usage_outbox
+from app.core.ai_usage import has_pending_writes_between
 
 UTC = timezone.utc
 COMPARISON_TIMEOUT = 3.0
@@ -167,7 +168,11 @@ async def local_comparison(start, end):
         async with asyncio.timeout(COMPARISON_TIMEOUT):
             # This read can safely finish in its thread after cancellation: it
             # neither acknowledges events nor sends anything to Neo4j.
-            if await asyncio.to_thread(usage_outbox.has_pending, lower, upper, timeout=OUTBOX_LOCK_TIMEOUT):
+            if (
+                has_pending_writes_between(lower, upper)
+                or await asyncio.to_thread(usage_outbox.has_pending, lower, upper, timeout=OUTBOX_LOCK_TIMEOUT)
+                or has_pending_writes_between(lower, upper)
+            ):
                 return {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
             async with neo4j_client.driver.session() as session:
                 first = await (await session.run("""
@@ -185,6 +190,8 @@ async def local_comparison(start, end):
                         sum(u.input_tokens) AS inputTokens, sum(u.cached_input_tokens) AS cachedInputTokens,
                         sum(u.output_tokens) AS outputTokens
                 """, start=lower, end=upper)).data()
+                if has_pending_writes_between(lower, upper):
+                    return {"status": "unavailable", "trackedFrom": tracked, "local": None, "differenceUsd": None}
                 # Legacy records have no proven project; never assign them to today's project.
                 if any(row["projectId"] != project for row in rows):
                     return {"status": "scope_unavailable", "trackedFrom": tracked, "local": None, "differenceUsd": None}

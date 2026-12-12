@@ -57,3 +57,17 @@ def has_pending(start, end, *, timeout=5.0):
             "SELECT 1 FROM events WHERE created_at >= ? AND created_at < ? LIMIT 1",
             (start.isoformat(), end.isoformat()),
         ).fetchone() is not None
+
+
+def sync_state(intervals, *, timeout=5.0):
+    # sqlite_sequence survives DELETE/acknowledge, unlike max(events.sequence).
+    # Read the watermark and pending flag in one SQLite statement/snapshot.
+    where = " OR ".join("(created_at >= ? AND created_at < ?)" for _ in intervals) or "0"
+    parameters = [bound.isoformat() for interval in intervals for bound in interval]
+    with database(timeout=timeout) as connection:
+        generation, pending = connection.execute(
+            "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0), "
+            f"EXISTS(SELECT 1 FROM events WHERE {where})",
+            parameters,
+        ).fetchone()
+    return generation, bool(pending)

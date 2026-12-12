@@ -358,3 +358,114 @@ async def test_sqlite_lock_wait_is_bounded_and_does_not_hide_provider_report(mon
     assert result["totals"] == provider["totals"]
     assert result["comparison"]["status"] == "unavailable"
     assert result["comparison"]["local"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_at,pending_in_interval", [
+    ("2026-12-10T00:00:00+00:00", True),
+    ("2026-12-10T18:00:00+00:00", True),   # Local day is Dec 11, still in the UTC range.
+    ("2026-12-09T18:00:00+00:00", False),  # Local day is Dec 10, outside the UTC range.
+    ("2026-12-10T23:59:59+00:00", True),
+    ("2026-12-11T00:00:00+00:00", False),  # Exclusive end boundary.
+    ("2026-12-10T00:00:00+07:00", False),
+    ("2026-12-11T00:00:00+07:00", True),
+])
+async def test_comparison_withholds_difference_for_memory_writes_by_utc_timestamp(monkeypatch, created_at, pending_in_interval):
+    from app.core import ai_usage
+
+    created = datetime.fromisoformat(created_at)
+    fields = {"created_at": created, "day": created.astimezone(ai_usage.REPORT_ZONE).date().isoformat()}
+    monkeypatch.setattr(ai_usage, "_pending_writes", {object(): fields})
+    run = AsyncMock(side_effect=[
+        SimpleNamespace(single=AsyncMock(return_value={"trackedFrom": datetime(2026, 12, 1, tzinfo=UTC)})),
+        SimpleNamespace(data=AsyncMock(return_value=[{"projectId": "proj_test", "cost": 100000000,
+            "calls": 1, "unknownCalls": 0, "inputTokens": 10, "cachedInputTokens": 0, "outputTokens": 2}])),
+    ])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(run=run)
+
+    provider = {"source": "openai", "totals": {"costUsd": Decimal("0.3")}, "series": [{"day": "2026-12-10", "calls": 2}]}
+    monkeypatch.setattr(reports, "provider_report", AsyncMock(return_value=provider))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    result = await reports.report(date(2026, 12, 10), date(2026, 12, 10))
+    assert result["totals"] == provider["totals"]
+    assert result["series"] == provider["series"]
+    if pending_in_interval:
+        run.assert_not_awaited()
+        assert result["comparison"] == {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
+    else:
+        assert result["comparison"]["status"] == "available"
+        assert result["comparison"]["differenceUsd"] == Decimal("0.2")
+
+
+@pytest.mark.asyncio
+async def test_comparison_rechecks_memory_writes_after_graph_read(monkeypatch):
+    from app.core import ai_usage
+
+    pending = {}
+    monkeypatch.setattr(ai_usage, "_pending_writes", pending)
+    tracked = datetime(2026, 12, 1, tzinfo=UTC)
+
+    async def data():
+        pending[object()] = {"created_at": datetime(2026, 12, 10, 18, tzinfo=UTC), "day": "2026-12-11"}
+        return [{"projectId": "proj_test", "cost": 100000000, "calls": 1, "unknownCalls": 0}]
+
+    run = AsyncMock(side_effect=[SimpleNamespace(single=AsyncMock(return_value={"trackedFrom": tracked})),
+                                SimpleNamespace(data=data)])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(run=run)
+
+    provider = {"source": "openai", "totals": {"costUsd": Decimal("0.3")}}
+    monkeypatch.setattr(reports, "provider_report", AsyncMock(return_value=provider))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    result = await reports.report(date(2026, 12, 10), date(2026, 12, 10))
+    assert run.await_count == 2
+    assert result["totals"] == provider["totals"]
+    assert result["comparison"] == {"status": "unavailable", "trackedFrom": tracked, "local": None, "differenceUsd": None}
+
+
+@pytest.mark.asyncio
+async def test_slow_start_enqueue_cannot_produce_an_available_local_difference(monkeypatch):
+    import threading
+    from unittest.mock import Mock
+    from app.core import ai_usage, usage_outbox
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 10, 18, tzinfo=UTC).astimezone(tz or UTC)
+
+    monkeypatch.setattr(ai_usage, "datetime", Clock)
+    monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 0.01)
+    release, entered = threading.Event(), threading.Event()
+    enqueue = usage_outbox.enqueue
+
+    def slow_enqueue(*args):
+        entered.set()
+        assert release.wait(3), "test did not release initial enqueue"
+        return enqueue(*args)
+
+    monkeypatch.setattr(usage_outbox, "enqueue", slow_enqueue)
+    session = Mock()
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    provider = {"source": "openai", "totals": {"costUsd": Decimal("0.3")}, "models": [{"model": "gpt-test"}]}
+    monkeypatch.setattr(reports, "provider_report", AsyncMock(return_value=provider))
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        assert not call._start_write.done()
+        assert usage_outbox.pending() == []
+        assert call.fields["day"] == "2026-12-11"
+        result = await reports.report(date(2026, 12, 10), date(2026, 12, 10))
+        session.assert_not_called()
+        assert result["models"] == provider["models"]
+        assert result["totals"] == provider["totals"]
+        assert result["comparison"]["status"] == "unavailable"
+        assert result["comparison"]["differenceUsd"] is None
+    finally:
+        release.set()
+        await asyncio.wait_for(ai_usage.drain_usage_writes(), 2)

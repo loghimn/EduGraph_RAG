@@ -135,6 +135,11 @@ def has_pending_writes(ranges):
     )
 
 
+def has_pending_writes_between(start, end):
+    # OpenAI reports use UTC instants, not the local reporting-day field.
+    return any(start <= fields["created_at"] < end for fields in _pending_writes.values())
+
+
 async def drain_usage_writes():
     # Finish disk enqueues and their deferred snapshots on shutdown, leaving
     # committed events available for replay on the next startup.
@@ -243,8 +248,10 @@ class UsageCall:
     async def _write_snapshot(self, fields):
         previous = self._deferred_write or self._start_write
         if previous is None or previous.done():
-            await _write(UPDATE_USAGE, id=self.id, fields=fields)
-            return
+            task = asyncio.create_task(_write(UPDATE_USAGE, id=self.id, fields=fields), name=f"usage-direct-{self.id}")
+            _pending_writes[task] = fields
+            task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
+            return await task
 
         async def deferred():
             try:

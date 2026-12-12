@@ -304,152 +304,79 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
 
 
 @pytest.mark.asyncio
-async def test_task_filter_applies_to_shared_observations():
-    tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=[]))))
-    first, last = date(2026, 1, 1), date(2026, 1, 15)
-    await reports._report_rows(tx, {(first, last)}, first, last, 1, 2, "12", "chat", 3, "13")
+async def test_database_report_pages_share_one_query_and_bind_filters():
+    payload = {key: [] for key in ("daily", "accounts", "sessions", "documents")}
+    result = SimpleNamespace(single=AsyncMock(return_value=payload))
+    tx = SimpleNamespace(run=AsyncMock(return_value=result))
+    first, middle, last = date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 15)
+    await reports._report_rows(tx, {(first, middle), (middle, last)}, first, last, 1, 2, "12", "chat", 3, "13")
 
     tx.run.assert_awaited_once()
+    result.single.assert_awaited_once()
     query = tx.run.await_args
-    assert query.kwargs["feature"] == "chat"
-    assert "$feature" in query.args[0]
-    assert "user" not in query.kwargs
-    assert "SKIP" not in query.args[0] and "LIMIT" not in query.args[0]
-    for field in ("user_id AS userId", "session_id AS sessionId", "document_id AS documentId"):
-        assert field in query.args[0]
+    assert query.args == (reports.REPORT,)
+    assert query.kwargs == {
+        "ranges": [{"start": "2026-01-01", "end": "2026-01-15"}],
+        "start": "2026-01-01", "end": "2026-01-15", "feature": "chat",
+        "account_offset": 5, "session_offset": 10, "document_offset": 15,
+        "limit": 6, "session_user": "12", "document_user": "13",
+    }
+    # Only the materialization reads graph nodes; each subquery reuses scalar maps.
+    assert reports.REPORT.count("MATCH (u:AiUsage)") == 1
+    assert reports.REPORT.count("UNWIND observations AS o") == 4
+    for fields, offset in (("userId, feature", "account_offset"), ("sessionId, userId", "session_offset"),
+                           ("documentId, userId", "document_offset")):
+        assert f"ORDER BY {fields} SKIP ${offset} LIMIT $limit" in reports.REPORT
+    assert "RETURN daily, accounts, sessions, documents" in reports.REPORT
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("completes_after_read", [False, True])
-async def test_daily_and_features_share_materialized_observations(completes_after_read):
-    first, middle, last = date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3)
-    rows = [
-        {"day": first.isoformat(), "feature": "chat", "cost": 100, "calls": 1, "unknown": 0},
-        {"day": middle.isoformat(), "feature": "chat", "cost": 200, "calls": 1, "unknown": 0,
-         "input": 10, "cached": 2, "output": 4, "input_cost": 100, "cached_cost": 20, "output_cost": 80},
-        {"day": middle.isoformat(), "feature": "unknown", "cost": 0, "calls": 1, "unknown": 1,
-         "unknown_tokens": 1, "unknown_breakdown": 1},
-        {"day": last.isoformat(), "feature": "chat", "cost": 300, "calls": 1, "unknown": 0},
-    ]
-
-    async def run(statement, **params):
-        if statement != reports.DAILY:
-            return SimpleNamespace(data=AsyncMock(return_value=[]))
-        assert (params["start"], params["end"]) == (first.isoformat(), last.isoformat())
-        observed = [row.copy() for row in rows]
-        if completes_after_read:
-            rows[2].update(cost=500, unknown=0, unknown_tokens=0, unknown_breakdown=0)
-        return SimpleNamespace(data=AsyncMock(return_value=observed))
-
-    tx = SimpleNamespace(run=AsyncMock(side_effect=run))
-    daily, _, _, _, features = await reports._report_rows(
-        tx, {(first, middle), (middle, last)}, middle, last, 0, 0, None, None,
-    )
-    assert sum(call.args[0] == reports.DAILY for call in tx.run.await_args_list) == 1
-    assert [row["feature"] for row in features] == ["chat", "unknown"]
-    selected = reports.totals(daily, middle, last)
-    assert reports.aggregate(features) == selected
-    assert selected["costUsd"] == 500 / ai_usage.USD_NANOS
-    assert selected["calls"] == 3
-    assert selected["unknownCalls"] == 1
-    assert selected["tokens"]["total"] == 14
-    assert selected["tokens"]["unknownCalls"] == 1
-    assert reports.totals(daily, first, last)["calls"] == 4
-
-
-@pytest.mark.asyncio
-async def test_materialized_report_keeps_empty_features_empty():
-    tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=[]))))
-    day = date(2026, 1, 1)
-    daily, _, _, _, features = await reports._report_rows(tx, {(day, day)}, day, day, 0, 0, None, None)
-    assert daily == {}
-    assert features == []
-    assert reports.aggregate(features) == reports.totals(daily, day, day)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("feature", ["chat", "document_review"])
-async def test_totals_and_breakdowns_keep_the_same_observation_when_call_completes(feature):
-    day = date(2026, 1, 1)
-    stored = {"day": day.isoformat(), "feature": feature, "userId": "12",
-              "sessionId": "18", "documentId": "101", "cost": 0, "calls": 1,
-              "unknown": 1, "unknown_tokens": 1, "unknown_breakdown": 1}
-
-    async def run(statement, **params):
-        observed = stored.copy()
-        # The completion commits after these measures were observed. A separate
-        # breakdown query would now see the priced values.
-        stored.update(cost=500, unknown=0, input=10, output=4, input_cost=100,
-                      output_cost=400, unknown_tokens=0, unknown_breakdown=0)
-        return SimpleNamespace(data=AsyncMock(return_value=[observed]))
-
-    tx = SimpleNamespace(run=AsyncMock(side_effect=run))
+async def test_database_page_and_totals_use_the_returned_observations_after_completion():
+    first, last = date(2026, 1, 1), date(2026, 1, 2)
+    measures = {"cost": 0, "calls": 1, "unknown": 1, "unknown_tokens": 1, "unknown_breakdown": 1}
+    stored = {**measures, "cost": 500, "unknown": 0}
+    pages = [{**measures, "userId": "12", "feature": "document_review"}]
+    payload = {
+        "daily": [
+            {"day": first.isoformat(), "feature": "chat", "cost": 100, "calls": 1, "unknown": 0},
+            {"day": last.isoformat(), "feature": "document_review", **measures},
+        ],
+        "accounts": pages,
+        "sessions": [{**measures, "userId": "12", "sessionId": "18"}],
+        "documents": [{**measures, "userId": "12", "documentId": "101"}],
+    }
+    tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(single=AsyncMock(return_value=payload))))
     daily, accounts, sessions, documents, features = await reports._report_rows(
-        tx, {(day, day)}, day, day, 0, 0, None, None,
+        tx, {(first, first), (last, last)}, last, last, 0, 0, None, None,
     )
-    selected = reports.totals(daily, day, day)
+    selected = reports.totals(daily, last, last)
+    for breakdown in (accounts, sessions, documents, features):
+        assert reports.aggregate(breakdown) == selected
+    assert accounts is pages  # The database page is used directly, without sorting/grouping it again.
     assert selected["unknownCalls"] == 1
     assert selected["costUsd"] == 0
-    for breakdown in (accounts, sessions, features):
-        assert reports.aggregate(breakdown) == selected
-    if feature == "document_review":
-        assert reports.aggregate(documents) == selected
-    else:
-        assert documents == []
+    assert stored["cost"] == 500
+    assert reports.totals(daily, first, last)["calls"] == 2
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("user_filter", [None, "12"])
-async def test_materialized_breakdowns_preserve_grouping_filters_and_pagination(user_filter):
-    first, last = date(2026, 1, 1), date(2026, 1, 2)
-    rows = [
-        {"day": day.isoformat(), "feature": feature, "userId": user,
-         "sessionId": f"s{i:02}", "documentId": f"d{i:02}", "cost": 10, "calls": 1, "unknown": 0}
-        for day in (first, last)
-        for i in range(23)
-        for user in ("12", "13")
-        for feature in ("document_ingestion", "document_review")
-    ]
-    tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=rows))))
+@pytest.mark.parametrize("returned_count", [0, 3, 5, 6])
+async def test_database_pages_keep_the_lookahead_for_has_more(returned_count):
+    day = date(2026, 1, 1)
+    # Deliberately unsorted: the application must preserve database ordering.
+    rows = [{"userId": str(i), "feature": "chat", "cost": i, "calls": 1, "unknown": 0}
+            for i in reversed(range(returned_count))]
+    payload = {"daily": [], "accounts": rows, "sessions": [], "documents": []}
+    tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(single=AsyncMock(return_value=payload))))
     daily, accounts, sessions, documents, features = await reports._report_rows(
-        tx, {(first, last)}, first, last, 0, 1, user_filter, None, 1, user_filter,
+        tx, {(day, day)}, day, day, 1, 2, None, None, 3,
     )
-    assert [(row["userId"], row["feature"]) for row in accounts] == [
-        (user, feature) for user in ("12", "13") for feature in ("document_ingestion", "document_review")
-    ]
-    assert reports.aggregate(accounts) == reports.totals(daily, first, last) == reports.aggregate(features)
-    users = ("12",) if user_filter else ("12", "13")
-    expected = [(i, user) for i in range(23) for user in users][20:41]
-    assert [(row["sessionId"], row["userId"]) for row in sessions] == [(f"s{i:02}", user) for i, user in expected]
-    assert [(row["documentId"], row["userId"]) for row in documents] == [(f"d{i:02}", user) for i, user in expected]
-    for breakdown in (sessions, documents):
-        assert all(row["cost"] == 40 and row["calls"] == 4 for row in breakdown)
-        page = reports.grouped_page(breakdown)
-        assert len(page["items"]) == min(len(expected), 20)
-        assert page["hasMore"] == (len(expected) > 20)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("page_number", [0, 1, 2, 3])
-async def test_materialized_accounts_page_by_identity_with_null_users_last(page_number):
-    first, last = date(2026, 1, 1), date(2026, 1, 2)
-    identities = [(f"{i:02}", feature) for i in range(21) for feature in ("chat", "system")]
-    identities.append((None, "system"))
-    # Deliberately return observations in the opposite order, over two days.
-    rows = [{"day": day.isoformat(), "userId": user, "feature": feature,
-             "cost": 10, "calls": 1, "unknown": 0}
-            for day in (first, last) for user, feature in reversed(identities)]
-    tx = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=rows))))
-    _, accounts, sessions, documents, _ = await reports._report_rows(
-        tx, {(first, last)}, first, last, page_number, 0, None, None,
-    )
-    offset = page_number * 20
-    assert [(row["userId"], row["feature"]) for row in accounts] == identities[offset:offset + 21]
-    assert all(row["cost"] == 20 and row["calls"] == 2 for row in accounts)
+    assert accounts is rows
+    assert sessions == documents == features == []
+    assert daily == {}
     page = reports.grouped_page(accounts)
-    assert len(page["items"]) == len(identities[offset:offset + 20])
-    assert page["hasMore"] == (len(identities) > offset + 20)
-    assert sessions == documents == []
+    assert [row["userId"] for row in page["items"]] == [row["userId"] for row in rows[:5]]
+    assert page["hasMore"] == (returned_count == 6)
 
 
 @pytest.mark.parametrize("created_at,pending_in_report", [
@@ -500,9 +427,15 @@ def test_usage_report_marks_pending_ranges_without_blocking_provisional_totals(m
 def test_usage_report_rechecks_writes_queued_during_neo4j_read(monkeypatch):
     from app.core import usage_outbox
 
+    instant = datetime(2026, 12, 10, 23, 59, 59, tzinfo=ai_usage.REPORT_ZONE)
+    monkeypatch.setattr(reports, "datetime", SimpleNamespace(
+        now=lambda zone: instant.astimezone(zone),
+        combine=datetime.combine, min=datetime.min,
+    ))
+
     async def read(*args):
         usage_outbox.enqueue("unused", {"id": "queued-during-read", "fields": {
-            "created_at": datetime.now(ai_usage.REPORT_ZONE).astimezone(timezone.utc),
+            "created_at": instant.astimezone(timezone.utc),
         }})
         return {}, [], [], [], []
 
@@ -526,15 +459,15 @@ async def test_unknown_sync_status_is_bounded_when_sqlite_fails(monkeypatch):
     from unittest.mock import Mock
 
     check = Mock(side_effect=sqlite3.OperationalError("database locked"))
-    monkeypatch.setattr(reports.usage_outbox, "has_pending", check)
+    monkeypatch.setattr(reports.usage_outbox, "sync_state", check)
     day = date(2026, 12, 10)
-    assert await reports.usage_sync_status({(day, day)}) == "unavailable"
+    assert await reports.usage_sync_status({(day, day)}) == ("unavailable", None)
     assert check.call_args.kwargs["timeout"] == 0.1
 
 
 def test_usage_report_keeps_known_totals_when_queue_drains_during_read(monkeypatch):
     today = datetime.now(ai_usage.REPORT_ZONE).date()
-    monkeypatch.setattr(reports, "usage_sync_status", AsyncMock(side_effect=["syncing", "complete"]))
+    monkeypatch.setattr(reports, "usage_sync_status", AsyncMock(side_effect=[("syncing", 1), ("complete", 1)]))
     rows = AsyncMock(return_value=({today: {"cost": 2_000_000, "calls": 2, "unknown": 0}}, [], [], [], []))
 
     @asynccontextmanager
@@ -549,3 +482,55 @@ def test_usage_report_keeps_known_totals_when_queue_drains_during_read(monkeypat
     assert result.json()["today"]["costUsd"] == 0.002
     assert result.json()["selected"]["calls"] == 2
     assert result.json()["sync"]["status"] == "syncing"
+
+
+@pytest.mark.parametrize("write_during_read", [False, True])
+def test_report_detects_a_write_that_is_acknowledged_between_empty_checks(monkeypatch, write_during_read):
+    from app.core import usage_outbox
+
+    original = usage_outbox.sync_state
+    observations = []
+    should_write = write_during_read
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+
+    def observe(*args, **kwargs):
+        state = original(*args, **kwargs)
+        observations.append(state)
+        return state
+
+    async def read(*args):
+        nonlocal should_write
+        # The graph report has already observed zero calls. A concurrent writer
+        # then enqueues, successfully sends and acknowledges a complete snapshot.
+        if should_write:
+            should_write = False
+            await ai_usage._write(ai_usage.UPDATE_USAGE, id="concurrent-call", fields={
+                "created_at": datetime.now(timezone.utc), "status": "priced", "cost_nanos": 500,
+            })
+            assert usage_outbox.pending() == []
+        return {}, [], [], [], []
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute_read=read)
+
+    monkeypatch.setattr(usage_outbox, "sync_state", observe)
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    app = FastAPI()
+    app.include_router(reports.router)
+    client = TestClient(app)
+    headers = {"X-Internal-Key": ai_usage.settings.INTERNAL_API_KEY}
+    result = client.get("/internal/ai-usage", headers=headers)
+    assert result.status_code == 200
+    assert len(observations) == 2
+    assert all(pending is False for _, pending in observations)
+    assert (observations[0][0] != observations[1][0]) == write_during_read
+    assert result.json()["sync"] == {
+        "status": "syncing" if write_during_read else "complete",
+        "retryAfterSeconds": 5 if write_during_read else None,
+    }
+    assert result.json()["selected"]["calls"] == 0  # Provisional observations are still returned.
+    # On a later idle read, the historical watermark is unchanged and complete.
+    assert client.get("/internal/ai-usage", headers=headers).json()["sync"] == {
+        "status": "complete", "retryAfterSeconds": None,
+    }
