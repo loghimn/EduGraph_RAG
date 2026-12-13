@@ -1,7 +1,7 @@
 """Read project-scoped OpenAI billing reports; never use the inference key."""
 import asyncio
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import time as clock
 
 import httpx
@@ -103,12 +103,15 @@ def aggregate_reports(costs, usage, start, end, project):
             "costItems": [{"lineItem": item, "costUsd": value} for item, value in sorted(items.items(), key=lambda pair: (-pair[1], pair[0]))]}
 
 
+def _provider_cache_key(start, end):
+    return (settings.OPENAI_ADMIN_KEY.get_secret_value().strip(), settings.OPENAI_USAGE_PROJECT_ID.strip(), start, end)
+
+
 async def provider_report(start, end, refresh=False):
-    key = settings.OPENAI_ADMIN_KEY.get_secret_value().strip()
-    project = settings.OPENAI_USAGE_PROJECT_ID.strip()
+    cache_key = _provider_cache_key(start, end)
+    key, project = cache_key[:2]
     if not key or not project:
         raise HTTPException(503, "Configure OPENAI_ADMIN_KEY and OPENAI_USAGE_PROJECT_ID on AI Core.")
-    cache_key = (key, project, start, end)
     cached = _cache.get(cache_key)
     if not refresh and cached and clock.monotonic() - cached[0] < 60:
         return cached[1]
@@ -149,7 +152,7 @@ async def _fetch_provider_report(key, project, start, end, cache_key):
         raise
     except (TimeoutError, httpx.RequestError):
         raise HTTPException(503, "OpenAI reports are temporarily unavailable. Try again shortly.") from None
-    except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+    except (ValueError, TypeError, KeyError, OverflowError, AttributeError, InvalidOperation):
         raise HTTPException(502, "OpenAI returned an invalid or incomplete report.") from None
     for expired in [item for item, (stored, _) in _cache.items() if clock.monotonic() - stored >= 60]:
         del _cache[expired]
@@ -214,8 +217,13 @@ async def local_comparison(start, end):
 
 async def report(start=None, end=None, refresh=False):
     start, end = report_range(start, end)
+    cached = _cache.get(_provider_cache_key(start, end))
     external = await provider_report(start, end, refresh)
-    comparison = await local_comparison(start, end)
+    if not refresh and cached is not None and external is cached[1]:
+        # Do not subtract a new local observation from an older provider snapshot.
+        comparison = {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
+    else:
+        comparison = await local_comparison(start, end)
     if comparison["status"] == "available":
         comparison["differenceUsd"] = external["totals"]["costUsd"] - comparison["local"]["costUsd"]
     return {**external, "comparison": comparison}

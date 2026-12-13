@@ -275,7 +275,8 @@ async def ai_usage_report(
     current, previous = comparison_ranges(end, compare)
     ranges = {(start, end), (month, today), current, previous}
     before_sync, before_generation = await usage_sync_status(ranges)
-    async with neo4j_client.driver.session() as db:
+    driver = neo4j_client.driver
+    async with driver.session(bookmark_manager=driver.execute_query_bookmark_manager) as db:
         daily, accounts, sessions, documents, features = await db.execute_read(
             _report_rows, ranges, start, end, accounts_page, sessions_page, session_user, feature, documents_page, document_user,
         )

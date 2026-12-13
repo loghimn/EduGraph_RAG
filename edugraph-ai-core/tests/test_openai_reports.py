@@ -517,6 +517,7 @@ async def test_comparison_rechecks_durable_state_after_graph_read(monkeypatch, w
             await ai_usage.drain_usage_writes()
             if write_state == "acknowledged":
                 await call.complete(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2)))
+                await ai_usage.retry_usage_writes()
         assert not ai_usage.has_pending_writes_between(datetime(2026, 12, 10, tzinfo=UTC), datetime(2026, 12, 11, tzinfo=UTC))
         assert bool(usage_outbox.pending()) == (write_state == "pending")
         return rows
@@ -549,3 +550,63 @@ async def test_comparison_rechecks_durable_state_after_graph_read(monkeypatch, w
         assert result["comparison"]["status"] == "unavailable"
         assert result["comparison"]["local"] is None
         assert result["comparison"]["differenceUsd"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["not-a-number", "", "secret-admin-test private amount details", "NaN", "Infinity"])
+async def test_malformed_usd_amount_returns_sanitized_502(monkeypatch, value):
+    mock_http(monkeypatch, lambda request: httpx.Response(200, json={
+        "data": [{"start_time": DAY, "results": [cost(value)] if request.url.path.endswith("/costs") else [usage()]}],
+        "has_more": False,
+    }))
+    with pytest.raises(HTTPException) as caught:
+        await reports.provider_report(date(2026, 12, 10), date(2026, 12, 10))
+    assert caught.value.status_code == 502
+    assert caught.value.detail == "OpenAI returned an invalid or incomplete report."
+    assert "secret-admin-test" not in caught.value.detail
+    assert "private amount details" not in caught.value.detail
+    assert reports._cache == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [False, True])
+async def test_cached_provider_totals_do_not_use_a_new_local_comparison(monkeypatch, refresh):
+    day = date(2026, 12, 11)  # Active UTC interval under the fixed fixture clock.
+    timestamp = int(datetime.combine(day, datetime.min.time(), UTC).timestamp())
+    provider_value, local_value = "1", Decimal("1")
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        rows = [cost(provider_value)] if request.url.path.endswith("/costs") else [usage()]
+        return httpx.Response(200, json={"data": [{"start_time": timestamp, "results": rows}], "has_more": False})
+
+    async def comparison(*args):
+        return {"status": "available", "trackedFrom": datetime(2026, 12, 1, tzinfo=UTC),
+                "local": {"costUsd": local_value}, "differenceUsd": None}
+
+    local = AsyncMock(side_effect=comparison)
+    mock_http(monkeypatch, handler)
+    monkeypatch.setattr(reports, "local_comparison", local)
+    first = await reports.report(day, day)
+    assert first["totals"]["costUsd"] == Decimal("1")
+    assert first["comparison"]["differenceUsd"] == 0
+    assert len(requests) == 2
+    provider_value, local_value = "2", Decimal("2")
+    cached = await reports.report(day, day)
+    assert cached["totals"] == first["totals"]
+    assert cached["series"] == first["series"]
+    assert cached["fetchedAt"] == first["fetchedAt"]
+    assert cached["comparison"] == {"status": "unavailable", "trackedFrom": None, "local": None, "differenceUsd": None}
+    assert len(requests) == 2  # Keep serving provider cache without a new fetch.
+    local.assert_awaited_once()  # Never compare the old $1 with a new local $2.
+    if not refresh:
+        key = reports._provider_cache_key(day, day)
+        stored, snapshot = reports._cache[key]
+        reports._cache[key] = (stored - 61, snapshot)
+    fresh = await reports.report(day, day, refresh=refresh)
+    assert fresh["totals"]["costUsd"] == Decimal("2")
+    assert fresh["comparison"]["status"] == "available"
+    assert fresh["comparison"]["differenceUsd"] == 0
+    assert len(requests) == 4
+    assert local.await_count == 2

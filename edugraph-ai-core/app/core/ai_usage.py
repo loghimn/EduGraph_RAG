@@ -250,12 +250,17 @@ class UsageCall:
         except TimeoutError:
             # Keep ownership and let SQLite finish without delaying dispatch.
             logger.warning("Initial usage enqueue continues in background for call %s", call.id)
+        except asyncio.CancelledError:
+            # The caller cannot dispatch until start returns. Queue an ordered
+            # rejection independently, even if the initial enqueue just finished.
+            await call._write_snapshot(call.fields | {"status": "rejected"}, defer=True)
+            raise
         return call
 
-    async def _write_snapshot(self, fields):
+    async def _write_snapshot(self, fields, *, defer=False, send=True):
         previous = self._deferred_write or self._start_write
-        if previous is None or previous.done():
-            task = asyncio.create_task(_write(UPDATE_USAGE, id=self.id, fields=fields), name=f"usage-direct-{self.id}")
+        if not defer and (previous is None or previous.done()):
+            task = asyncio.create_task(_write(UPDATE_USAGE, send=send, id=self.id, fields=fields), name=f"usage-direct-{self.id}")
             _pending_writes[task] = fields
             task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
             return await task
@@ -264,8 +269,9 @@ class UsageCall:
             try:
                 # Preserve enqueue order if the initial disk write exceeded its
                 # budget, without delaying a first token or fallback attempt.
-                await asyncio.shield(previous)
-                await _write(UPDATE_USAGE, id=self.id, fields=fields)
+                if previous is not None:
+                    await asyncio.shield(previous)
+                await _write(UPDATE_USAGE, send=send, id=self.id, fields=fields)
             except Exception:
                 logger.exception("Could not record deferred usage for call %s", self.id)
 
@@ -280,7 +286,9 @@ class UsageCall:
                               getattr(response, "service_tier", None))
         fields["status"] = "priced" if fields["cost_nanos"] is not None else "unknown"
         fields["provider_response_id"] = getattr(response, "id", None)
-        await self._write_snapshot(self.fields | fields)
+        # Keep graph delivery out of the provider response path. The retry worker
+        # delivers snapshots after their durable SQLite enqueue.
+        await self._write_snapshot(self.fields | fields, send=False)
 
     async def reject_if_unbilled(self, error: Exception):
         status = getattr(error, "status_code", None)

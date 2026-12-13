@@ -271,11 +271,14 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
          {"cost": 0, "calls": 1, "unknown": 1, "feature": "document_ingestion"}],
     ))
 
+    manager = object()
+
     @asynccontextmanager
-    async def session():
+    async def session(*, bookmark_manager):
+        assert bookmark_manager is manager
         yield SimpleNamespace(execute_read=rows)
 
-    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
     app.include_router(reports.router)
     response = TestClient(app).get(
@@ -403,11 +406,14 @@ def test_usage_report_marks_pending_ranges_without_blocking_provisional_totals(m
     sequence = usage_outbox.enqueue("unused", {"id": "queued-call", "fields": {"created_at": created}})
     rows = AsyncMock(return_value=({}, [], [], [], []))
 
+    manager = object()
+
     @asynccontextmanager
-    async def session():
+    async def session(*, bookmark_manager):
+        assert bookmark_manager is manager
         yield SimpleNamespace(execute_read=rows)
 
-    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
     app.include_router(reports.router)
     client = TestClient(app)
@@ -439,11 +445,14 @@ def test_usage_report_rechecks_writes_queued_during_neo4j_read(monkeypatch):
         }})
         return {}, [], [], [], []
 
+    manager = object()
+
     @asynccontextmanager
-    async def session():
+    async def session(*, bookmark_manager):
+        assert bookmark_manager is manager
         yield SimpleNamespace(execute_read=read)
 
-    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
     app.include_router(reports.router)
     result = TestClient(app).get(
@@ -470,11 +479,14 @@ def test_usage_report_keeps_known_totals_when_queue_drains_during_read(monkeypat
     monkeypatch.setattr(reports, "usage_sync_status", AsyncMock(side_effect=[("syncing", 1), ("complete", 1)]))
     rows = AsyncMock(return_value=({today: {"cost": 2_000_000, "calls": 2, "unknown": 0}}, [], [], [], []))
 
+    manager = object()
+
     @asynccontextmanager
-    async def session():
+    async def session(*, bookmark_manager):
+        assert bookmark_manager is manager
         yield SimpleNamespace(execute_read=rows)
 
-    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
     app.include_router(reports.router)
     result = TestClient(app).get("/internal/ai-usage", headers={"X-Internal-Key": ai_usage.settings.INTERNAL_API_KEY})
@@ -510,12 +522,15 @@ def test_report_detects_a_write_that_is_acknowledged_between_empty_checks(monkey
             assert usage_outbox.pending() == []
         return {}, [], [], [], []
 
+    manager = object()
+
     @asynccontextmanager
-    async def session():
+    async def session(*, bookmark_manager):
+        assert bookmark_manager is manager
         yield SimpleNamespace(execute_read=read)
 
     monkeypatch.setattr(usage_outbox, "sync_state", observe)
-    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session))
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
     app.include_router(reports.router)
     client = TestClient(app)
