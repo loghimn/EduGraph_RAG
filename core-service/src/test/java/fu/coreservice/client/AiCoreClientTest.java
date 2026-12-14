@@ -18,6 +18,7 @@ import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 import java.util.Map;
 import java.net.InetSocketAddress;
+import java.time.LocalDate;
 import java.util.concurrent.atomic.AtomicReference;
 import com.sun.net.httpserver.HttpServer;
 
@@ -32,6 +33,24 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class AiCoreClientTest {
+    @Test void openAiReportForwardsDatesAndRefreshWithoutSendingAnAdminKeyFromJava() {
+        server.expect(requestTo("http://localhost:8082/internal/openai-reports?start=2026-12-10&end=2026-12-10&refresh=true"))
+                .andExpect(method(HttpMethod.GET)).andExpect(header("X-Internal-Key", "test-key"))
+                .andRespond(withSuccess("""
+                    {"source":"openai","projectId":"proj_test","start":"2026-12-10","end":"2026-12-10",
+                     "timezone":"UTC","fetchedAt":"2026-12-11T12:00:00Z",
+                     "totals":{"costUsd":0.123456789,"inputTokens":100,"cachedInputTokens":30,
+                         "outputTokens":20,"totalTokens":120,"calls":2},
+                     "series":[],"models":[],"costItems":[],
+                     "comparison":{"status":"before_tracking","trackedFrom":null,"local":null,"differenceUsd":null}}
+                    """, MediaType.APPLICATION_JSON));
+        var result = client.getOpenAiReport(LocalDate.of(2026, 12, 10), LocalDate.of(2026, 12, 10), true);
+        assertThat(result.projectId()).isEqualTo("proj_test");
+        assertThat(result.totals().costUsd()).isEqualByComparingTo("0.123456789");
+        assertThat(result.totals().totalTokens()).isEqualTo(120);
+        assertThat(result.comparison().differenceUsd()).isNull();
+        server.verify();
+    }
 
     @Test
     void publishesReviewedDifficultyIncludingExplicitUnratedValue() throws Exception {
@@ -75,6 +94,40 @@ class AiCoreClientTest {
         assertThat(client.updateDocumentDraft(108L, 32L, 4L,
                 new fu.coreservice.dto.document.DocumentDraftUpdateRequest("review-old")))
                 .containsEntry("status", "processing");
+        server.verify();
+    }
+
+    @Test
+    void usageReportForwardsFiltersAndReadsExactCosts() {
+        var start = LocalDate.of(2026, 1, 1);
+        var end = LocalDate.of(2026, 1, 15);
+        server.expect(requestTo("http://localhost:8082/internal/ai-usage?start=2026-01-01&end=2026-01-15"
+                        + "&grain=week&compare=quarter&accounts_page=1&sessions_page=2&documents_page=3&document_user=16&session_user=15&feature=chat"))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header("X-Internal-Key", "test-key"))
+                .andRespond(withSuccess("""
+                        {"start":"2026-01-01","end":"2026-01-15","asOf":"2026-01-16",
+                         "generatedAt":"2026-12-11T12:00:00Z","sync":{"status":"syncing","retryAfterSeconds":5},
+                         "today":{"costUsd":0.000001485,"calls":1,"unknownCalls":0},
+                         "series":[{"from":"2026-01-01","to":"2026-01-04","costUsd":0,"calls":0,"unknownCalls":0}],
+                         "accounts":{"items":[{"userId":"15","feature":"chat","costUsd":0.002,"calls":3,
+                                               "unknownCalls":1}],"hasMore":false},
+                         "sessions":{"items":[{"userId":"15","sessionId":"18","costUsd":0.002,
+                                              "calls":3,"unknownCalls":1}],"hasMore":false},
+                         "documents":{"items":[{"userId":"15","documentId":"101","costUsd":0.002,
+                                               "calls":3,"unknownCalls":1}],"hasMore":true}}
+                        """, MediaType.APPLICATION_JSON));
+        var report = client.getAiUsage(start, end, "week", "quarter", 1, 2, 15L, "chat", 3, 16L);
+        assertThat(report.start()).isEqualTo(start);
+        assertThat(report.sync().status()).isEqualTo("syncing");
+        assertThat(report.sync().retryAfterSeconds()).isEqualTo(5);
+        assertThat(report.generatedAt()).isNotNull();
+        assertThat(report.today().costUsd()).isEqualByComparingTo("0.000001485");
+        assertThat(report.series().getFirst().to()).isEqualTo(LocalDate.of(2026, 1, 4));
+        assertThat(report.accounts().items().getFirst().feature()).isEqualTo("chat");
+        assertThat(report.sessions().items().getFirst().unknownCalls()).isEqualTo(1);
+        assertThat(report.documents().items().getFirst().documentId()).isEqualTo("101");
+        assertThat(report.documents().hasMore()).isTrue();
         server.verify();
     }
 

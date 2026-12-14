@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir --only-binary=:all: --require-hashes \
 COPY --chown=root:root --chmod=755 app ./app
 COPY --chown=root:root --chmod=755 prompts ./prompts
 COPY --chown=root:root --chmod=755 scripts/run_pipeline.py ./scripts/run_pipeline.py
+COPY --chown=root:root --chmod=755 scripts/init_usage_schema.py ./scripts/init_usage_schema.py
 USER 10001
 EXPOSE 8082
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8082", "--workers", "1"]

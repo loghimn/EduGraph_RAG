@@ -15,6 +15,7 @@ from app.core.errors import InvalidPathError
 from app.core.identifiers import DocumentId
 from scripts.run_pipeline import delete_document
 from app.core.document_tasks import document_tasks
+from app.core.ai_usage import usage_actor
 
 logger = logging.getLogger(__name__)
 COURSE_OWNER_REQUIRED = "Permission denied: user is not course owner"
@@ -206,7 +207,8 @@ async def generate_course_prerequisites(course_id: str, user_id: str, background
             
     async def _bg_prereq():
         try:
-            await run_prerequisite_pipeline(course_id)
+            with usage_actor("prerequisites", user_id, course_id):
+                await run_prerequisite_pipeline(course_id)
         except Exception as e:
             print(f"Error in background prerequisites: {e}")
 

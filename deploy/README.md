@@ -76,6 +76,15 @@ Trong container, `localhost` là container đó. Nếu DB chạy trực tiếp t
 
 Profile production tắt SQL log/Swagger và bật secure session cookie. Hiện vẫn dùng `DB_DDL_AUTO=update` để tương thích cơ chế schema upgrade của dự án. Sao lưu DB trước mỗi release. Chỉ chuyển sang `validate` sau khi schema được tạo và có quy trình migration đầy đủ; rollback image không hoàn tác schema hay dữ liệu.
 
+**Neo4j AI spending — triển khai mới và nâng cấp:** trước khi đưa phiên bản này vào phục vụ, quản trị viên phải tạo schema AiUsage bằng tài khoản có quyền tạo constraint/index. Có thể chạy `python scripts/init_usage_schema.py` từ thư mục `edugraph-ai-core` với cấu hình Neo4j của tài khoản quản trị; script cũng có trong image tại `/app/scripts/init_usage_schema.py`. Lệnh chạy lại an toàn, báo lỗi với exit code khác 0 nếu thất bại. Hoặc chạy hai câu lệnh sau trong Neo4j Browser/Query của đúng database:
+
+```cypher
+CREATE CONSTRAINT ai_usage_id IF NOT EXISTS FOR (u:AiUsage) REQUIRE u.id IS UNIQUE;
+CREATE INDEX ai_usage_day IF NOT EXISTS FOR (u:AiUsage) ON (u.day);
+```
+
+Constraint bảo đảm không tạo trùng bản ghi call khi ghi đồng thời; index phục vụ truy vấn ngày. Nếu có dữ liệu AiUsage cũ bị trùng `id`, xử lý trước khi chạy lại và chỉ tiếp tục triển khai khi cả hai lệnh thành công. Runtime `NEO4J_USERNAME` chỉ cần quyền đọc/ghi dữ liệu; AI core không chạy DDL trong startup. Giữ thông tin đăng nhập quản trị riêng khỏi `.env` runtime. Khi nâng cấp các phiên bản sau, chạy lại bước này trước khi khởi động image mới để áp dụng schema usage mới nếu có.
+
 ## 4. Domain và Cloudflare Tunnel
 
 1. Thêm `edugraph-rag.io.vn` vào Cloudflare DNS. Với full DNS setup, cập nhật nameserver được Cloudflare cấp tại Mắt Bão, giữ đủ bản ghi hiện tại, đặc biệt MX/TXT nếu có email. Không cần chuyển nhà đăng ký tên miền.

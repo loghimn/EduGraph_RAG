@@ -27,6 +27,7 @@ class PublicCourse(BaseModel):
 class ChatRequest(BaseModel):
     course_id: Optional[str] = None
     user_id: str
+    session_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
     message: str = Field(min_length=1, max_length=12000)
     concept_ids: Optional[List[str]] = Field(default=None, max_length=20)
     graph_relationship: Optional[GraphRelationship] = None

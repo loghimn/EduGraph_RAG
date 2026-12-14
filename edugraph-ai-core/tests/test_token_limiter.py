@@ -23,6 +23,88 @@ class FakeClock:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("after_dispatch", [False, True])
+async def test_cancellation_refunds_only_before_provider_dispatch(streaming, after_dispatch):
+    from app.core.llm import LLMClient, estimate_request_tokens
+
+    client = LLMClient()
+    provider = MagicMock()
+    client.openai_client = provider
+    entered = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    start = AsyncMock(side_effect=None if after_dispatch else block)
+    dispatch = AsyncMock(side_effect=block)
+    provider.chat.completions.create = dispatch
+    provider.chat.completions.with_raw_response.create = dispatch
+    limiter = MagicMock(wait_and_deduct=AsyncMock(), refund=AsyncMock())
+    prompt = "test prompt"
+    with (
+        patch("app.core.llm.UsageCall.start", start),
+        patch("app.core.rate_limiter.token_limiter", limiter),
+    ):
+        stream = client.generate_stream(prompt) if streaming else None
+        request = asyncio.create_task(
+            anext(stream) if streaming else client._call_provider(provider, "model", prompt, False)
+        )
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        if stream is not None:
+            await stream.aclose()
+
+    if after_dispatch:
+        dispatch.assert_awaited_once()
+        limiter.refund.assert_not_awaited()
+    else:
+        dispatch.assert_not_awaited()
+        reservation = len(prompt) // 4 + 600 if streaming else estimate_request_tokens(prompt, False)
+        limiter.refund.assert_awaited_once_with(reservation)
+
+
+@pytest.mark.asyncio
+async def test_stream_fallback_start_cancellation_does_not_refund_primary_reservation():
+    from app.core.llm import LLMClient
+
+    client = LLMClient()
+    client.openai_client = MagicMock()
+    fallback = MagicMock()
+    client.gemini_clients = [fallback]
+    client.openai_client.chat.completions.create = AsyncMock(side_effect=RuntimeError("provider failed"))
+    fallback.chat.completions.create = AsyncMock()
+    entered = asyncio.Event()
+    call = MagicMock(reject_if_unbilled=AsyncMock())
+
+    async def start(provider, model):
+        if provider == "openai":
+            return call
+        entered.set()
+        await asyncio.Future()
+
+    limiter = MagicMock(wait_and_deduct=AsyncMock(), refund=AsyncMock())
+    with (
+        patch("app.core.llm.UsageCall.start", side_effect=start),
+        patch("app.core.rate_limiter.token_limiter", limiter),
+    ):
+        stream = client.generate_stream("test prompt")
+        request = asyncio.create_task(anext(stream))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        await stream.aclose()
+
+    client.openai_client.chat.completions.create.assert_awaited_once()
+    fallback.chat.completions.create.assert_not_awaited()
+    limiter.refund.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_token_limiter_rejects_requests_over_tpm_limit():
     limiter = TokenLimiter(tpm_limit=10)
 

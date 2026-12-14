@@ -2,6 +2,8 @@ package fu.coreservice;
 
 import com.fasterxml.jackson.databind.*;
 import fu.coreservice.client.AiCoreClient;
+import fu.coreservice.dto.admin.AdminAiUsageResponse;
+import fu.coreservice.dto.admin.OpenAiReportResponse;
 import fu.coreservice.dto.admin.UpdateAdminUserRequest;
 import fu.coreservice.entity.*;
 import fu.coreservice.exception.AppException;
@@ -22,17 +24,40 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import java.util.*;
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.concurrent.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest
 @TestPropertySource(locations = "classpath:application-context-test.properties", properties = "DB_URL=jdbc:h2:mem:admin-management-http;MODE=PostgreSQL;DB_CLOSE_DELAY=-1")
 class AdminManagementHttpTest {
+    @Test void openAiReportsRequireAdminAndReturnProjectScopedData() throws Exception {
+        var student = seed(UserRole.STUDENT);
+        var date = LocalDate.of(2026, 12, 10);
+        var totals = new OpenAiReportResponse.Metrics(new BigDecimal("0.123456789"), 100, 30, 20, 120, 2, 0L);
+        when(ai.getOpenAiReport(date, date, false)).thenReturn(new OpenAiReportResponse(
+                "openai", "proj_test", date, date, "UTC", java.time.OffsetDateTime.parse("2026-12-11T12:00:00Z"),
+                totals, List.of(), List.of(), List.of(),
+                new OpenAiReportResponse.Comparison("before_tracking", null, null, null)));
+        var path = "/api/admin/openai-reports";
+        send(get(path), null, null, 401);
+        send(get(path), login(student.getEmail()).path("accessToken").asText(), null, 403);
+        var data = send(get(path).param("start", date.toString()).param("end", date.toString()), token, null, 200).path("data");
+        assertThat(data.path("source").asText()).isEqualTo("openai");
+        assertThat(data.path("projectId").asText()).isEqualTo("proj_test");
+        assertThat(data.path("totals").path("totalTokens").asLong()).isEqualTo(120);
+        assertThat(data.path("totals").path("costUsd").decimalValue()).isEqualByComparingTo("0.123456789");
+        assertThat(data.path("comparison").path("status").asText()).isEqualTo("before_tracking");
+        assertThat(data.toString()).doesNotContain("OPENAI_ADMIN_KEY", "Authorization", "Bearer");
+    }
     @Autowired WebApplicationContext context;
     @Autowired UserRepository users;
     @Autowired UserSessionRepository sessions;
+    @Autowired ChatSessionRepository chatSessions;
     @Autowired CourseRepository courses;
     @Autowired DocumentRepository documents;
     @Autowired ActivityLogRepository logs;
@@ -79,6 +104,57 @@ class AdminManagementHttpTest {
         }
         send(post("/api/admin/users"), studentToken, Map.of(), 403);
         send(patch("/api/admin/users/" + student.getUserId()), studentToken, update(detail(student.getUserId())), 403);
+    }
+    @Test void spendingIsAdminOnlyAndResolvesEduGraphAccounts() throws Exception {
+        var student = seed(UserRole.STUDENT);
+        var studentToken = login(student.getEmail()).path("accessToken").asText();
+        var date = LocalDate.of(2026, 1, 15);
+        var cost = new BigDecimal("0.001965");
+        var tokens = new AdminAiUsageResponse.Tokens(1000, 200, 300, 1300, 1);
+        var costs = new AdminAiUsageResponse.Costs(new BigDecimal("0.0006"), new BigDecimal("0.000015"),
+                new BigDecimal("0.00135"), 1);
+        var totals = new AdminAiUsageResponse.Totals(cost, 2, 1, tokens, costs);
+        var chatSession = chatSessions.saveAndFlush(ChatSession.builder().learner(student).title("Session management overview").build());
+        var row = new AdminAiUsageResponse.Row(student.getUserId().toString(), null, chatSession.getSessionId().toString(), "chat", cost, 2, 1, tokens, costs, null, null, null);
+        var page = new AdminAiUsageResponse.Page(List.of(row), false);
+        var document = documents.saveAndFlush(Document.builder().fileName("Algorithms.pdf")
+                .docStatus(UploadStatus.COMPLETED).user(student).build());
+        var docRow = new AdminAiUsageResponse.Row(student.getUserId().toString(), null, null, null,
+                cost, 2, 1, tokens, costs, document.getDocumentId().toString(), null, null);
+        var docPage = new AdminAiUsageResponse.Page(List.of(docRow), true);
+        when(ai.getAiUsage(date, date, "day", "month", 0, 0, null, "chat", 3, student.getUserId())).thenReturn(
+                new AdminAiUsageResponse(date, date, date, totals, totals, totals, List.of(), null, null, page, page, docPage,
+                        List.of(new AdminAiUsageResponse.Feature("chat", cost, 2, 1, tokens, costs)),
+                        java.time.OffsetDateTime.parse("2026-12-11T12:00:00Z"), new AdminAiUsageResponse.Sync("syncing", 5)));
+        String path = "/api/admin/ai-usage";
+        send(get(path), null, null, 401);
+        send(get(path), studentToken, null, 403);
+        var report = send(get(path).param("start", date.toString()).param("end", date.toString())
+                .param("feature", "chat").param("documentsPage", "3").param("documentUser", student.getUserId().toString()), token, null, 200).path("data");
+        assertThat(report.path("sync").path("status").asText()).isEqualTo("syncing");
+        assertThat(report.path("sync").path("retryAfterSeconds").asInt()).isEqualTo(5);
+        assertThat(report.path("generatedAt").asText()).isNotBlank();
+        assertThat(report.path("start").asText()).isEqualTo("2026-01-15");
+        assertThat(report.path("accounts").path("items").get(0).path("username").asText()).isEqualTo(student.getUsername());
+        assertThat(report.path("accounts").path("items").get(0).path("feature").asText()).isEqualTo("chat");
+        assertThat(report.path("features").get(0).path("feature").asText()).isEqualTo("chat");
+        assertThat(report.path("features").get(0).path("costUsd").decimalValue()).isEqualByComparingTo(cost);
+        assertThat(report.path("sessions").path("items").get(0).path("sessionId").asText()).isEqualTo(chatSession.getSessionId().toString());
+        assertThat(report.path("sessions").path("items").get(0).path("sessionTitle").asText()).isEqualTo("Session management overview");
+        var docItem = report.path("documents").path("items").get(0);
+        assertThat(docItem.path("documentId").asText()).isEqualTo(document.getDocumentId().toString());
+        assertThat(docItem.path("documentName").asText()).isEqualTo("Algorithms.pdf");
+        assertThat(docItem.path("username").asText()).isEqualTo(student.getUsername());
+        assertThat(report.path("documents").path("hasMore").asBoolean()).isTrue();
+        for (var item : List.of(report.path("selected"), report.path("accounts").path("items").get(0),
+                report.path("sessions").path("items").get(0), docItem)) {
+            assertThat(item.path("tokens").path("total").asLong()).isEqualTo(1300);
+            assertThat(item.path("tokens").path("cachedInput").asLong()).isEqualTo(200);
+            assertThat(item.path("tokens").path("unknownCalls").asLong()).isEqualTo(1);
+            assertThat(item.path("costs").path("inputUsd").decimalValue()).isEqualByComparingTo("0.0006");
+            assertThat(item.path("costs").path("cachedInputUsd").decimalValue()).isEqualByComparingTo("0.000015");
+            assertThat(item.path("costs").path("outputUsd").decimalValue()).isEqualByComparingTo("0.00135");
+        }
     }
     @Test void createInstructorUsesPendingApprovalAndExistingReviewFlow() throws Exception {
         String email = UUID.randomUUID() + "@example.invalid";
@@ -142,9 +218,12 @@ class AdminManagementHttpTest {
         Course course = courses.saveAndFlush(Course.builder().user(teacher).courseName("Course").description("test").domain("CS").language("vi").notebook(false).build());
         courses.saveAndFlush(Course.builder().user(teacher).courseName("Notebook").description("test").domain("CS").language("vi").notebook(true).build());
         documents.saveAndFlush(Document.builder().course(course).user(teacher).docStatus(UploadStatus.FAILED).fileName("test.pdf").build());
+        documents.saveAndFlush(Document.builder().course(course).user(teacher).docStatus(UploadStatus.CANCELLED).fileName("cancelled.pdf").build());
         var after = send(get("/api/admin/dashboard"), token, null, 200).path("data");
         assertThat(after.path("totalUsers").asLong()).isEqualTo(before.path("totalUsers").asLong() + 1);
-        for (String field : List.of("instructors", "courses", "notebooks", "documents", "failedDocuments")) assertThat(after.path(field).asLong()).isEqualTo(before.path(field).asLong() + 1);
+        for (String field : List.of("instructors", "courses", "notebooks", "failedDocuments", "cancelledDocuments")) assertThat(after.path(field).asLong()).isEqualTo(before.path(field).asLong() + 1);
+        assertThat(after.path("documents").asLong()).isEqualTo(before.path("documents").asLong() + 2);
+        assertThat(after.path("completedDocuments").asLong()).isEqualTo(before.path("completedDocuments").asLong());
         assertThat(after.path("students").asLong() + after.path("instructors").asLong() + after.path("admins").asLong()).isEqualTo(after.path("totalUsers").asLong());
     }
     @Test void concurrentAdminsCannotDisableEachOtherAtTheSameTime() throws Exception {
