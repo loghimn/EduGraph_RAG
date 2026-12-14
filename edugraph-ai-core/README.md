@@ -27,6 +27,8 @@ If you see encoding issues on Windows, set the environment variable: set PYTHONU
 
 ## Chạy và kiểm tra AI core
 
+Trước lần chạy đầu tiên hoặc khi nâng cấp lên phiên bản có AI spending, dùng tài khoản Neo4j quản trị có quyền tạo constraint/index để chạy `python scripts/init_usage_schema.py` trong thư mục `edugraph-ai-core`. Lệnh dùng cấu hình `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, chạy lại an toàn và trả lỗi nếu tạo schema thất bại. Phải hoàn tất bước này trước khi nhận lưu lượng: constraint `ai_usage_id` bảo đảm mỗi call chỉ có một bản ghi, index `ai_usage_day` hỗ trợ báo cáo. Sau đó dùng tài khoản runtime có quyền đọc/ghi dữ liệu; startup không tạo schema và không yêu cầu quyền quản trị schema. Không lưu thông tin đăng nhập quản trị vào cấu hình runtime.
+
 Trong thư mục `edugraph-ai-core`, sau khi kích hoạt virtualenv:
 
 ```powershell

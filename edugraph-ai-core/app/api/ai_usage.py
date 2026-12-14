@@ -245,7 +245,7 @@ async def usage_sync_status(ranges):
         # A read-only check may finish in its thread after the budget expires.
         async with asyncio.timeout(0.5):
             generation, pending = await asyncio.to_thread(observe)
-            return ("syncing" if pending else "complete"), generation
+            return ("syncing" if pending or has_pending_writes(ranges) else "complete"), generation
     except Exception:
         return "unavailable", None
 

@@ -132,7 +132,11 @@ class LLMClient:
         
         await token_limiter.wait_and_deduct(estimated_tokens)
         provider = "openai" if client is self.openai_client else "gemini"
-        call = await UsageCall.start(provider, model)
+        try:
+            call = await UsageCall.start(provider, model)
+        except asyncio.CancelledError:
+            await token_limiter.refund(estimated_tokens)
+            raise
         try:
             raw_response = await client.chat.completions.with_raw_response.create(**kwargs)
             headers = raw_response.headers
@@ -298,10 +302,16 @@ class LLMClient:
             cache.set(cache_key, content)
             return content
 
-    async def _open_usage_stream(self, client, provider, model, prompt):
+    async def _open_usage_stream(self, client, provider, model, prompt, *, reserved_tokens=0):
         # Start has its own short SQLite budget; it never waits for Neo4j.
         # The first-token timeout below measures only the provider attempt.
-        call = await UsageCall.start(provider, model)
+        try:
+            call = await UsageCall.start(provider, model)
+        except asyncio.CancelledError:
+            if reserved_tokens:
+                from app.core.rate_limiter import token_limiter
+                await token_limiter.refund(reserved_tokens)
+            raise
 
         async def open_and_read():
             stream = await client.chat.completions.create(
@@ -346,11 +356,13 @@ class LLMClient:
 
     async def generate_stream(self, prompt: str, priority: bool = True) -> AsyncGenerator[str, None]:
         from app.core.rate_limiter import token_limiter
-        await token_limiter.wait_and_deduct(len(prompt) // 4 + 600, priority=priority)
+        estimated_tokens = len(prompt) // 4 + 600
+        await token_limiter.wait_and_deduct(estimated_tokens, priority=priority)
 
         try:
             stream, first, call = await self._open_usage_stream(
-                self.openai_client, "openai", settings.MODEL_MAIN, prompt
+                self.openai_client, "openai", settings.MODEL_MAIN, prompt,
+                reserved_tokens=estimated_tokens,
             )
         except StopAsyncIteration:
             return

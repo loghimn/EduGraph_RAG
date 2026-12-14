@@ -549,3 +549,68 @@ def test_report_detects_a_write_that_is_acknowledged_between_empty_checks(monkey
     assert client.get("/internal/ai-usage", headers=headers).json()["sync"] == {
         "status": "complete", "retryAfterSeconds": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_report_rechecks_memory_when_completion_starts_during_final_sqlite_probe(monkeypatch):
+    import threading
+    from app.core import usage_outbox
+
+    instant = datetime(2026, 12, 10, 12, tzinfo=ai_usage.REPORT_ZONE)
+    clock = SimpleNamespace(now=lambda zone: instant.astimezone(zone), combine=datetime.combine, min=datetime.min)
+    monkeypatch.setattr(reports, "datetime", clock)
+    monkeypatch.setattr(ai_usage, "datetime", clock)
+    monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    await ai_usage.drain_usage_writes()
+    await ai_usage.retry_usage_writes()
+    assert usage_outbox.pending() == []
+    probe_entered, release_probe = threading.Event(), threading.Event()
+    completion_entered, release_completion = threading.Event(), threading.Event()
+    original_state, enqueue = usage_outbox.sync_state, usage_outbox.enqueue
+    observations = []
+
+    def probe(*args, **kwargs):
+        state = original_state(*args, **kwargs)
+        observations.append(state)
+        if len(observations) == 2:
+            probe_entered.set()
+            assert release_probe.wait(3), "test did not release final SQLite probe"
+        return state
+
+    def blocked_enqueue(*args):
+        completion_entered.set()
+        assert release_completion.wait(3), "test did not release completion enqueue"
+        return enqueue(*args)
+
+    manager = object()
+
+    @asynccontextmanager
+    async def session(*, bookmark_manager):
+        assert bookmark_manager is manager
+        yield SimpleNamespace(execute_read=AsyncMock(return_value=(
+            {instant.date(): {"cost": 0, "calls": 1, "unknown": 1}}, [], [], [], [],
+        )))
+
+    monkeypatch.setattr(usage_outbox, "sync_state", probe)
+    monkeypatch.setattr(usage_outbox, "enqueue", blocked_enqueue)
+    monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
+    request = asyncio.create_task(reports.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY))
+    completion = None
+    try:
+        assert await asyncio.to_thread(probe_entered.wait, 1)
+        completion = asyncio.create_task(call.complete(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2))))
+        assert await asyncio.to_thread(completion_entered.wait, 1)
+        assert usage_outbox.pending() == []
+        assert ai_usage.has_pending_writes({(instant.date(), instant.date())})
+        release_probe.set()
+        result = await asyncio.wait_for(request, 1)
+        assert observations[0] == observations[1]  # Empty queue and unchanged durable generation.
+        assert result["sync"] == {"status": "syncing", "retryAfterSeconds": 5}
+        assert result["selected"]["unknownCalls"] == 1
+        assert not completion.done()
+    finally:
+        release_probe.set()
+        release_completion.set()
+        await asyncio.gather(*(task for task in (request, completion) if task is not None), return_exceptions=True)
+        await ai_usage.drain_usage_writes()

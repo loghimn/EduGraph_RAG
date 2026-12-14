@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from app.core.embedding import EmbeddingModel
-from app.core.ai_usage import init_usage_schema, shutdown_usage, usage_retry_worker
+from app.core.ai_usage import shutdown_usage, usage_retry_worker
 from app.db.neo4j_client import neo4j_client
 from app.config import settings
 
@@ -31,7 +31,6 @@ async def lifespan(app: FastAPI):
         # Warm up and recover only after Neo4j connectivity has been verified.
         embed_model = EmbeddingModel()
         embed_model.load()
-        await init_usage_schema()
         usage_worker = asyncio.create_task(usage_retry_worker(), name="ai-usage-retry")
         from app.services.ingest import recover_processing_documents
         await recover_processing_documents()

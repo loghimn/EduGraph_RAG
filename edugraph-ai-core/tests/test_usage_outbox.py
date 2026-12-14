@@ -19,6 +19,7 @@ async def storage(monkeypatch, tmp_path):
     # Storage correctness tests do not assume a disk operation finishes in 50ms.
     # Latency/cancellation tests override this budget explicitly.
     monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 1.0)
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 1.0)
     yield
     while ai_usage._pending_writes:
         await asyncio.gather(*list(ai_usage._pending_writes), return_exceptions=True)
@@ -87,11 +88,53 @@ async def test_failed_completion_and_rejection_remain_retryable(monkeypatch):
     monkeypatch.setattr(ai_usage.neo4j_client, "driver", None)
     rejected = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
     await rejected.reject_if_unbilled(SimpleNamespace(status_code=429))
+    await ai_usage.drain_usage_writes()
     assert usage_outbox.pending()[-1][2]["fields"]["status"] == "rejected"
     assert "MERGE" in usage_outbox.pending()[-1][1]
     monkeypatch.setattr(ai_usage.neo4j_client, "driver", SimpleNamespace(execute_query=execute))
     await ai_usage.retry_usage_writes()
     assert usage_outbox.pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_stage", ["enqueue", "delivery"])
+async def test_rejection_after_completed_start_does_not_wait_for_accounting(monkeypatch, blocked_stage):
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    assert call._start_write.done()
+    release, entered = threading.Event(), threading.Event()
+    enqueue = usage_outbox.enqueue
+    sent = []
+
+    def blocked_enqueue(statement, parameters):
+        if parameters["fields"]["status"] == "rejected" and blocked_stage == "enqueue":
+            entered.set()
+            assert release.wait(3), "test did not release SQLite"
+        return enqueue(statement, parameters)
+
+    async def send(statement, parameters):
+        sent.append(parameters)
+        if blocked_stage == "delivery":
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        return False
+
+    monkeypatch.setattr(usage_outbox, "enqueue", blocked_enqueue)
+    monkeypatch.setattr(ai_usage, "_send", send)
+    try:
+        await asyncio.wait_for(call.reject_if_unbilled(SimpleNamespace(status_code=429)), 0.2)
+        assert await asyncio.to_thread(entered.wait, 1)
+        assert call._deferred_write in ai_usage._pending_writes
+        assert not call._deferred_write.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(ai_usage.drain_usage_writes(), 3)
+
+    events = usage_outbox.pending()
+    assert [parameters["fields"]["status"] for _, _, parameters in events] == ["unknown", "rejected"]
+    assert all(parameters["id"] == call.id for _, _, parameters in events)
+    assert events[0][0] < events[1][0]
+    assert sent[-1]["fields"]["status"] == "rejected"
 
 
 @pytest.mark.asyncio
@@ -521,7 +564,8 @@ async def test_rejection_storage_failure_preserves_provider_error_refund_and_ret
     assert create.await_count == deduct.await_count == (2 if recovers_on_retry else 4)
     assert refund.await_count == (1 if recovers_on_retry else 4)
     assert all(call.args == (902,) for call in refund.await_args_list)
-    assert "Could not record rejected usage" in caplog.text
+    await ai_usage.drain_usage_writes()
+    assert "Could not record deferred usage" in caplog.text
     queued = usage_outbox.pending()
     failed_attempts = 1 if recovers_on_retry else 4
     assert len(queued) == failed_attempts * (2 if operation == "acknowledge" else 1) + (2 if recovers_on_retry else 0)
@@ -557,6 +601,7 @@ async def test_slow_sqlite_does_not_delay_stream_dispatch_first_tokens_or_fallba
     monkeypatch.setattr(llm.settings, "MODEL_FALLBACK", "gemini-2.5-flash")
     monkeypatch.setattr(llm.settings, "STREAM_FIRST_TOKEN_TIMEOUT", 0.2)
     monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 0.15)
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 0.01)
     monkeypatch.setattr("app.core.rate_limiter.token_limiter.wait_and_deduct", AsyncMock())
     monkeypatch.setattr("app.core.rate_limiter.token_limiter.refund", AsyncMock())
     send = AsyncMock(return_value=False)
@@ -680,7 +725,6 @@ async def test_shutdown_closes_neo4j_while_worker_sqlite_read_is_stalled(monkeyp
     monkeypatch.setattr(main.neo4j_client, "connect", AsyncMock())
     monkeypatch.setattr(main.neo4j_client, "close", close)
     monkeypatch.setattr(main, "EmbeddingModel", MagicMock())
-    monkeypatch.setattr(main, "init_usage_schema", AsyncMock())
     monkeypatch.setattr(main, "usage_retry_worker", worker)
     monkeypatch.setattr(main, "shutdown_usage", shutdown)
     monkeypatch.setattr(document_tasks, "shutdown", AsyncMock())
@@ -705,6 +749,7 @@ async def test_shutdown_closes_neo4j_while_worker_sqlite_read_is_stalled(monkeyp
 
 @pytest.mark.asyncio
 async def test_shutdown_abandons_slow_enqueue_without_sending_deferred_snapshots(monkeypatch):
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 0.01)
     enqueue = usage_outbox.enqueue
     release, started, finished = threading.Event(), threading.Event(), threading.Event()
     send = AsyncMock(return_value=True)
@@ -815,8 +860,8 @@ async def test_direct_completion_is_pending_before_sqlite_commit_and_keeps_repor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
-async def test_direct_snapshot_preserves_result_error_and_cancellation(monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel", "cancel_then_error"])
+async def test_direct_snapshot_preserves_result_error_and_cancellation(monkeypatch, caplog, outcome):
     from datetime import date
 
     entered, release = asyncio.Event(), asyncio.Event()
@@ -829,7 +874,7 @@ async def test_direct_snapshot_preserves_result_error_and_cancellation(monkeypat
         assert ai_usage._pending_writes[asyncio.current_task()] is fields
         entered.set()
         await release.wait()
-        if outcome == "error":
+        if outcome in {"error", "cancel_then_error"}:
             raise error
         return marker
 
@@ -839,10 +884,15 @@ async def test_direct_snapshot_preserves_result_error_and_cancellation(monkeypat
     try:
         await asyncio.wait_for(entered.wait(), 1)
         assert ai_usage.has_pending_writes({(date(2026, 1, 1), date(2026, 1, 1))})
-        if outcome == "cancel":
+        if outcome.startswith("cancel"):
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            assert ai_usage.has_pending_writes({(date(2026, 1, 1), date(2026, 1, 1))})
+            release.set()
+            await ai_usage.drain_usage_writes()
+            if outcome == "cancel_then_error":
+                assert "Direct usage write failed for call direct-call" in caplog.text
         else:
             release.set()
             if outcome == "error":
@@ -859,6 +909,7 @@ async def test_direct_snapshot_preserves_result_error_and_cancellation(monkeypat
 
 @pytest.mark.asyncio
 async def test_shutdown_drains_other_snapshots_after_a_direct_write_fails(monkeypatch, caplog):
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 0.01)
     monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=False))
     failing_call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
     await ai_usage.drain_usage_writes()
@@ -893,7 +944,7 @@ async def test_shutdown_drains_other_snapshots_after_a_direct_write_fails(monkey
         waiting_call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
         assert await asyncio.to_thread(start_entered.wait, 1)
         await waiting_call.complete(response())  # Deferred behind the blocked start.
-        direct = asyncio.create_task(failing_call.complete(response()))
+        direct = asyncio.create_task(failing_call._write_snapshot(failing_call.fields | {"status": "priced"}, send=False))
         assert await asyncio.to_thread(failure_entered.wait, 1)
         tasks = list(ai_usage._pending_writes)
         shutdown = asyncio.create_task(ai_usage.shutdown_usage(None, timeout=1))
@@ -1059,3 +1110,183 @@ async def test_provider_result_returns_after_durable_enqueue_without_waiting_for
         release_graph.set()
         if replay is not None:
             await asyncio.gather(replay, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_caller_before_direct_task_starts_still_enqueues_final_usage(monkeypatch):
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    await ai_usage.drain_usage_writes()
+    create_task, write = asyncio.create_task, ai_usage._write
+    entered, release = asyncio.Event(), asyncio.Event()
+    children = []
+
+    async def held_write(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await write(*args, **kwargs)
+
+    def cancel_before_child_runs(coro, *args, **kwargs):
+        child = create_task(coro, *args, **kwargs)
+        if kwargs.get("name") == f"usage-direct-{call.id}":
+            assert not entered.is_set()
+            children.append(child)
+            asyncio.current_task().cancel()
+        return child
+
+    monkeypatch.setattr(ai_usage, "_write", held_write)
+    monkeypatch.setattr(ai_usage.asyncio, "create_task", cancel_before_child_runs)
+    caller = create_task(call.complete(response()))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 0.5)
+        await asyncio.wait_for(entered.wait(), 1)
+        assert len(children) == 1
+        assert not children[0].cancelled()
+        assert children[0] in ai_usage._pending_writes
+        assert [params["fields"]["status"] for _, _, params in usage_outbox.pending()] == ["unknown"]
+        release.set()
+        await asyncio.wait_for(ai_usage.drain_usage_writes(), 2)
+        events = usage_outbox.pending()
+        assert [params["fields"]["status"] for _, _, params in events] == ["unknown", "priced"]
+        assert events[-1][2]["id"] == call.id
+        assert events[-1][2]["fields"]["cost_nanos"] == 16500
+        assert events[-1][2]["fields"]["output_tokens"] == 2
+        assert children[0] not in ai_usage._pending_writes
+    finally:
+        release.set()
+        await asyncio.gather(caller, *children, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_slow_completion_enqueue_does_not_hold_response_or_stream_done(monkeypatch, streaming):
+    from app.chat import context
+    from app.core import llm
+    from app.services import chat
+
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 0.01)
+    monkeypatch.setattr(llm.settings, "MODEL_MAIN", "gpt-5.4-mini")
+    client = llm.LLMClient()
+    cache = MagicMock()
+    cache.__contains__.return_value = False
+    monkeypatch.setattr(llm, "cache", cache)
+    monkeypatch.setattr(context, "llm_client", client)
+    monkeypatch.setattr(chat, "llm_client", client)
+    monkeypatch.setattr(chat, "read_answer", lambda *args: None)
+    monkeypatch.setattr(chat, "save_answer", lambda *args: None)
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.wait_and_deduct", AsyncMock())
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.update_from_headers", AsyncMock())
+    monkeypatch.setattr("app.core.rate_limiter.token_limiter.refund", AsyncMock())
+    send = AsyncMock(return_value=False)
+    monkeypatch.setattr(ai_usage, "_send", send)
+    enqueue = usage_outbox.enqueue
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_enqueue(statement, parameters):
+        if parameters["fields"]["status"] == "priced":
+            entered.set()
+            assert release.wait(3), "test did not release completion storage"
+        return enqueue(statement, parameters)
+
+    monkeypatch.setattr(usage_outbox, "enqueue", slow_enqueue)
+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+    if streaming:
+        async def chunks():
+            for word in ("Hello", " world"):
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=word))])
+            yield SimpleNamespace(usage=usage, choices=[])
+        monkeypatch.setattr(client.openai_client.chat.completions, "create", AsyncMock(side_effect=lambda **kwargs: chunks()))
+
+        async def answer():
+            return [frame async for frame in chat._answer_events("test", [])]
+        work = answer()
+    else:
+        parsed = SimpleNamespace(usage=usage, choices=[SimpleNamespace(
+            message=SimpleNamespace(content='{"query":"standalone rewritten question"}'), finish_reason="stop")])
+        raw = SimpleNamespace(headers={}, parse=lambda: parsed)
+        monkeypatch.setattr(client.openai_client.chat.completions.with_raw_response, "create", AsyncMock(return_value=raw))
+        work = context.resolve_question("nó là gì?", [{"role": "user", "content": "Explain NULL"}])
+    try:
+        result = await asyncio.wait_for(work, 0.5)
+        assert await asyncio.to_thread(entered.wait, 1)
+        if streaming:
+            assert any("event: answer" in frame and "Hello world" in frame for frame in result)
+            assert "event: done" in result[-1]
+        else:
+            assert result == "standalone rewritten question"
+        assert not release.is_set()
+        assert [params["fields"]["status"] for _, _, params in usage_outbox.pending()] == ["unknown"]
+        assert ai_usage._pending_writes
+        assert all(not task.cancelled() for task in ai_usage._pending_writes)
+    finally:
+        release.set()
+        await asyncio.wait_for(ai_usage.drain_usage_writes(), 2)
+    send.assert_not_awaited()
+    queued = usage_outbox.pending()
+    assert [params["fields"]["status"] for _, _, params in queued] == ["unknown", "priced"]
+    assert queued[-1][2]["fields"]["cost_nanos"] == 16500
+    assert queued[-1][2]["fields"]["output_tokens"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_timed_out_completion_keeps_newer_snapshots_ordered(monkeypatch, first_fails):
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 0.01)
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    await ai_usage.drain_usage_writes()
+    enqueue = usage_outbox.enqueue
+    first_entered, second_entered, release = threading.Event(), threading.Event(), threading.Event()
+
+    def store(statement, parameters):
+        output = parameters["fields"].get("output_tokens")
+        if output == 2:
+            first_entered.set()
+            assert release.wait(3), "test did not release first completion"
+            if first_fails:
+                raise sqlite3.OperationalError("first completion failed")
+        elif output == 20:
+            second_entered.set()
+        return enqueue(statement, parameters)
+
+    monkeypatch.setattr(usage_outbox, "enqueue", store)
+    try:
+        await asyncio.wait_for(call.complete(response()), 0.5)
+        assert await asyncio.to_thread(first_entered.wait, 1)
+        await asyncio.wait_for(call.complete(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=20))), 0.5)
+        assert not second_entered.is_set()
+        assert len(usage_outbox.pending()) == 1
+    finally:
+        release.set()
+        await asyncio.wait_for(ai_usage.drain_usage_writes(), 2)
+    outputs = [params["fields"].get("output_tokens") for _, _, params in usage_outbox.pending()]
+    assert outputs == ([None, 20] if first_fails else [None, 2, 20])
+    assert usage_outbox.pending()[-1][2]["fields"]["cost_nanos"] == 97500
+
+
+@pytest.mark.asyncio
+async def test_deferred_completion_that_finishes_within_budget_is_durable_before_return(monkeypatch):
+    monkeypatch.setattr(ai_usage, "START_ENQUEUE_TIMEOUT", 0.01)
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 0.5)
+    entered, release = threading.Event(), threading.Event()
+    enqueue = usage_outbox.enqueue
+
+    def store(statement, parameters):
+        if parameters["fields"]["status"] == "unknown":
+            entered.set()
+            assert release.wait(3), "test did not release initial enqueue"
+        return enqueue(statement, parameters)
+
+    monkeypatch.setattr(usage_outbox, "enqueue", store)
+    call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
+    completion = asyncio.create_task(call.complete(response()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        done, _ = await asyncio.wait({completion}, timeout=0.02)
+        assert not done
+        release.set()
+        await asyncio.wait_for(completion, 1)
+        assert [params["fields"]["status"] for _, _, params in usage_outbox.pending()] == ["unknown", "priced"]
+    finally:
+        release.set()
+        await asyncio.gather(completion, return_exceptions=True)
+        await ai_usage.drain_usage_writes()

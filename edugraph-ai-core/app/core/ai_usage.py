@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 REPORT_ZONE = timezone(timedelta(hours=7), "Asia/Ho_Chi_Minh")
 USD_NANOS = 1_000_000_000
 START_ENQUEUE_TIMEOUT = 0.05
+COMPLETION_ENQUEUE_TIMEOUT = 0.05
 _pending_writes: dict[asyncio.Task, dict] = {}
 USAGE_DDL = (
     "CREATE CONSTRAINT ai_usage_id IF NOT EXISTS FOR (u:AiUsage) REQUIRE u.id IS UNIQUE",
@@ -257,20 +258,32 @@ class UsageCall:
             raise
         return call
 
-    async def _write_snapshot(self, fields, *, defer=False, send=True):
+    async def _write_snapshot(self, fields, *, defer=False, send=True, wait=False):
         previous = self._deferred_write or self._start_write
         if not defer and (previous is None or previous.done()):
             task = asyncio.create_task(_write(UPDATE_USAGE, send=send, id=self.id, fields=fields), name=f"usage-direct-{self.id}")
+            object.__setattr__(self, "_deferred_write", task)
             _pending_writes[task] = fields
-            task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
-            return await task
+
+            def finished(completed):
+                _pending_writes.pop(completed, None)
+                if not completed.cancelled() and (error := completed.exception()) is not None:
+                    logger.error("Direct usage write failed for call %s", self.id, exc_info=error)
+
+            task.add_done_callback(finished)
+            return await asyncio.shield(task)
 
         async def deferred():
             try:
                 # Preserve enqueue order if the initial disk write exceeded its
                 # budget, without delaying a first token or fallback attempt.
                 if previous is not None:
-                    await asyncio.shield(previous)
+                    try:
+                        await asyncio.shield(previous)
+                    except Exception:
+                        # Each snapshot is complete. A failed older enqueue must
+                        # not prevent this newer snapshot from being persisted.
+                        pass
                 await _write(UPDATE_USAGE, send=send, id=self.id, fields=fields)
             except Exception:
                 logger.exception("Could not record deferred usage for call %s", self.id)
@@ -279,6 +292,8 @@ class UsageCall:
         object.__setattr__(self, "_deferred_write", task)
         _pending_writes[task] = self.fields
         task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
+        if wait:
+            return await asyncio.shield(task)
 
     async def complete(self, response):
         model = getattr(response, "model", None) or self.model
@@ -288,13 +303,17 @@ class UsageCall:
         fields["provider_response_id"] = getattr(response, "id", None)
         # Keep graph delivery out of the provider response path. The retry worker
         # delivers snapshots after their durable SQLite enqueue.
-        await self._write_snapshot(self.fields | fields, send=False)
+        try:
+            async with asyncio.timeout(COMPLETION_ENQUEUE_TIMEOUT):
+                await self._write_snapshot(self.fields | fields, send=False, wait=True)
+        except TimeoutError:
+            logger.warning("Completion usage enqueue continues in background for call %s", self.id)
 
     async def reject_if_unbilled(self, error: Exception):
         status = getattr(error, "status_code", None)
         if status in (400, 401, 403, 404, 422, 429):
             try:
-                await self._write_snapshot(self.fields | {"status": "rejected"})
+                await self._write_snapshot(self.fields | {"status": "rejected"}, defer=True)
             except Exception:
                 # Preserve the provider error so callers can refund and retry.
                 # Successfully queued events remain available to the worker.
