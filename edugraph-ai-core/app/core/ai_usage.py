@@ -21,6 +21,7 @@ USD_NANOS = 1_000_000_000
 START_ENQUEUE_TIMEOUT = 0.05
 COMPLETION_ENQUEUE_TIMEOUT = 0.05
 _pending_writes: dict[asyncio.Task, dict] = {}
+_write_generations: dict[str, int] = {}
 USAGE_DDL = (
     "CREATE CONSTRAINT ai_usage_id IF NOT EXISTS FOR (u:AiUsage) REQUIRE u.id IS UNIQUE",
     "CREATE INDEX ai_usage_day IF NOT EXISTS FOR (u:AiUsage) ON (u.day)",
@@ -127,6 +128,21 @@ async def _write(statement: str, *, send=True, **parameters):
     sequence = await to_thread_owned(usage_outbox.enqueue, statement, parameters)
     if send and await _send(statement, parameters | {"sequence": sequence}):
         await to_thread_owned(usage_outbox.acknowledge, parameters["id"], sequence)
+
+
+def _register_write(task, fields):
+    # Retain a day-level watermark after a task leaves the pending registry.
+    # Registration runs before the first await, on the event loop thread.
+    day = fields["day"]
+    _write_generations[day] = _write_generations.get(day, 0) + 1
+    _pending_writes[task] = fields
+
+
+def usage_write_generation(ranges):
+    return sum(
+        generation for day, generation in _write_generations.items()
+        if any(lower.isoformat() <= day <= upper.isoformat() for lower, upper in ranges)
+    )
 
 
 def has_pending_writes(ranges):
@@ -244,7 +260,7 @@ class UsageCall:
 
         task = asyncio.create_task(enqueue(), name=f"usage-start-{call.id}")
         object.__setattr__(call, "_start_write", task)
-        _pending_writes[task] = call.fields
+        _register_write(task, call.fields)
         task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=START_ENQUEUE_TIMEOUT)
@@ -263,7 +279,7 @@ class UsageCall:
         if not defer and (previous is None or previous.done()):
             task = asyncio.create_task(_write(UPDATE_USAGE, send=send, id=self.id, fields=fields), name=f"usage-direct-{self.id}")
             object.__setattr__(self, "_deferred_write", task)
-            _pending_writes[task] = fields
+            _register_write(task, fields)
 
             def finished(completed):
                 _pending_writes.pop(completed, None)
@@ -290,7 +306,7 @@ class UsageCall:
 
         task = asyncio.create_task(deferred(), name=f"usage-snapshot-{self.id}")
         object.__setattr__(self, "_deferred_write", task)
-        _pending_writes[task] = self.fields
+        _register_write(task, self.fields)
         task.add_done_callback(lambda completed: _pending_writes.pop(completed, None))
         if wait:
             return await asyncio.shield(task)

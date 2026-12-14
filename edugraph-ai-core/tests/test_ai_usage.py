@@ -56,7 +56,7 @@ async def test_document_routes_keep_document_identity_in_background_usage(monkey
     assert len([item for item in fields if item["status"] == "priced"]) == 2
 
 
-def test_prices_cached_input_and_output_including_reasoning():
+def test_prices_cached_input_and_output_including_reasoning(default_usage_prices):
     usage = SimpleNamespace(
         prompt_tokens=1_000, completion_tokens=300,
         prompt_tokens_details=SimpleNamespace(cached_tokens=200),
@@ -552,14 +552,17 @@ def test_report_detects_a_write_that_is_acknowledged_between_empty_checks(monkey
 
 
 @pytest.mark.asyncio
-async def test_report_rechecks_memory_when_completion_starts_during_final_sqlite_probe(monkeypatch):
+@pytest.mark.parametrize("finishes_during_probe,in_range", [(False, True), (True, True), (True, False)])
+async def test_report_rechecks_memory_when_completion_starts_during_final_sqlite_probe(monkeypatch, finishes_during_probe, in_range):
     import threading
     from app.core import usage_outbox
 
+    monkeypatch.setattr(ai_usage, "COMPLETION_ENQUEUE_TIMEOUT", 0.01)
     instant = datetime(2026, 12, 10, 12, tzinfo=ai_usage.REPORT_ZONE)
     clock = SimpleNamespace(now=lambda zone: instant.astimezone(zone), combine=datetime.combine, min=datetime.min)
     monkeypatch.setattr(reports, "datetime", clock)
-    monkeypatch.setattr(ai_usage, "datetime", clock)
+    call_instant = instant if in_range else datetime(2020, 1, 1, tzinfo=ai_usage.REPORT_ZONE)
+    monkeypatch.setattr(ai_usage, "datetime", SimpleNamespace(now=lambda zone: call_instant.astimezone(zone)))
     monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
     call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
     await ai_usage.drain_usage_writes()
@@ -602,13 +605,31 @@ async def test_report_rechecks_memory_when_completion_starts_during_final_sqlite
         completion = asyncio.create_task(call.complete(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2))))
         assert await asyncio.to_thread(completion_entered.wait, 1)
         assert usage_outbox.pending() == []
-        assert ai_usage.has_pending_writes({(instant.date(), instant.date())})
+        assert ai_usage.has_pending_writes({(instant.date(), instant.date())}) == in_range
+        if finishes_during_probe:
+            release_completion.set()
+            await asyncio.wait_for(completion, 1)
+            await ai_usage.drain_usage_writes()
+            await ai_usage.retry_usage_writes()
+            assert usage_outbox.pending() == []
+            assert not ai_usage.has_pending_writes({(instant.date(), instant.date())})
+        else:
+            # The caller may return on budget expiry while its enqueue is owned.
+            await asyncio.wait_for(completion, 1)
         release_probe.set()
         result = await asyncio.wait_for(request, 1)
         assert observations[0] == observations[1]  # Empty queue and unchanged durable generation.
-        assert result["sync"] == {"status": "syncing", "retryAfterSeconds": 5}
+        assert result["sync"] == {
+            "status": "syncing" if in_range else "complete", "retryAfterSeconds": 5 if in_range else None,
+        }
         assert result["selected"]["unknownCalls"] == 1
-        assert not completion.done()
+        assert (call._deferred_write in ai_usage._pending_writes) == (not finishes_during_probe)
+        if not finishes_during_probe:
+            assert not call._deferred_write.done()
+        if finishes_during_probe:
+            # An idle follow-up does not stay provisional due to the watermark.
+            follow_up = await reports.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY)
+            assert follow_up["sync"] == {"status": "complete", "retryAfterSeconds": None}
     finally:
         release_probe.set()
         release_completion.set()

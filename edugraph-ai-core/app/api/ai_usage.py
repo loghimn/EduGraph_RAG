@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query
 
-from app.core.ai_usage import REPORT_ZONE, USD_NANOS, has_pending_writes
+from app.core.ai_usage import REPORT_ZONE, USD_NANOS, has_pending_writes, usage_write_generation
 from app.core import usage_outbox
 from app.core.internal_auth import verify_internal_key
 from app.db.neo4j_client import neo4j_client
@@ -241,11 +241,15 @@ async def usage_sync_status(ranges):
 
     if has_pending_writes(ranges):
         return "syncing", None
+    before_writes = usage_write_generation(ranges)
     try:
         # A read-only check may finish in its thread after the budget expires.
         async with asyncio.timeout(0.5):
             generation, pending = await asyncio.to_thread(observe)
-            return ("syncing" if pending or has_pending_writes(ranges) else "complete"), generation
+            # A write may have registered and finished after SQLite took its
+            # observation, leaving neither that observation nor memory pending.
+            changed = before_writes != usage_write_generation(ranges)
+            return ("syncing" if pending or changed or has_pending_writes(ranges) else "complete"), generation
     except Exception:
         return "unavailable", None
 

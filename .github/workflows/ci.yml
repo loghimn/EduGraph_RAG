@@ -38,6 +38,7 @@ jobs:
         run: |
           bash outputs/java-docker-retry-check.sh
           bash outputs/maven-bootstrap-tests.sh
+          bash outputs/maven-verify-tests.sh
           python3 outputs/retry-assertion-regression.py
           python3 -m unittest discover -s outputs -p test_retry_fixture_paths.py
 
@@ -62,7 +63,7 @@ jobs:
           bash ../outputs/maven-bootstrap-command.sh
       - name: Test and package
         working-directory: ${{ matrix.service }}
-        run: bash mvnw -B -ntp verify
+        run: bash ../outputs/maven-verify-command.sh
       - name: Prepare verified runtime package
         working-directory: ${{ matrix.service }}
         run: |
