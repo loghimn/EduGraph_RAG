@@ -27,7 +27,7 @@ def test_knowledge_graph_returns_concepts_and_prerequisite_edges(monkeypatch):
         assert course_id == "course-1"
         return graph, 7, {}, []
 
-    monkeypatch.setattr("app.api.knowledge_graph.get_course_graph", fake_get_course_graph)
+    monkeypatch.setattr("app.services.knowledge_graph.get_course_graph", fake_get_course_graph)
 
     response = client.get(
         "/courses/course-1/knowledge-graph",
@@ -87,7 +87,7 @@ def test_knowledge_graph_concept_detail_includes_sources(monkeypatch):
         assert (course_id, concept_id) == ("course-1", "concept-a")
         return concept
 
-    monkeypatch.setattr("app.api.knowledge_graph.get_knowledge_graph_concept", fake_get_concept)
+    monkeypatch.setattr("app.services.knowledge_graph.get_knowledge_graph_concept", fake_get_concept)
 
     response = client.get(
         "/courses/course-1/knowledge-graph/concepts/concept-a",
@@ -102,7 +102,7 @@ def test_knowledge_graph_concept_detail_returns_404_when_missing(monkeypatch):
     async def fake_get_concept(course_id, concept_id):
         return None
 
-    monkeypatch.setattr("app.api.knowledge_graph.get_knowledge_graph_concept", fake_get_concept)
+    monkeypatch.setattr("app.services.knowledge_graph.get_knowledge_graph_concept", fake_get_concept)
 
     response = client.get(
         "/courses/course-1/knowledge-graph/concepts/missing",

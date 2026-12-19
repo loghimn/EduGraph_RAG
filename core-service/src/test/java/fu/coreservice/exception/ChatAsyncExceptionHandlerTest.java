@@ -1,12 +1,13 @@
 package fu.coreservice.exception;
 
+import fu.coreservice.service.MaskedAccessAudit;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChatAsyncExceptionHandlerTest {
-    private final GlobalExceptionHandler handler = new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatSessionRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.LearningPathPlanRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatMessageRepository.class));
+    private final GlobalExceptionHandler handler = new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(MaskedAccessAudit.class));
 
     @Test
     void timeoutBeforeCommitReturns503Json() {

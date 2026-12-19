@@ -2,6 +2,7 @@ package fu.coreservice.service.impl;
 
 import fu.coreservice.entity.*;
 import fu.coreservice.repository.*;
+import fu.coreservice.service.CoursePrivacyService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -10,11 +11,11 @@ import java.time.LocalDateTime;
 
 @Service
 @RequiredArgsConstructor
-public class CoursePrivacyService {
+public class CoursePrivacyServiceImpl implements CoursePrivacyService {
     private final CourseEnrollmentRepository enrollments;
     private final CoursePrivacyMailRepository mail;
 
-    /** Caller holds the course write lock, also used by enrollment creation. */
+    @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void makePrivate(Course course) {
         for (CourseEnrollment enrollment : enrollments.findByCourse(course)) {

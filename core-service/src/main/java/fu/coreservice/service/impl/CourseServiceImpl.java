@@ -10,6 +10,7 @@ import fu.coreservice.exception.AppException;
 import fu.coreservice.exception.ErrorCode;
 import fu.coreservice.repository.CourseRepository;
 import fu.coreservice.repository.UserRepository;
+import fu.coreservice.service.CoursePrivacyService;
 import fu.coreservice.service.CourseService;
 import fu.coreservice.utils.SecurityUtils;
 import lombok.RequiredArgsConstructor;

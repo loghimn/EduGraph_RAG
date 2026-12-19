@@ -1,5 +1,6 @@
 package fu.coreservice.exception;
 
+import fu.coreservice.service.impl.MaskedAccessAuditImpl;
 import fu.coreservice.repository.*;
 import fu.coreservice.service.ActivityAlertService;
 import org.junit.jupiter.api.AfterEach;
@@ -19,8 +20,8 @@ import static org.mockito.Mockito.*;
 class ActivityAlertExceptionTest {
     private final ActivityAlertService alerts = mock(ActivityAlertService.class);
     private final ChatSessionRepository sessions = mock(ChatSessionRepository.class);
-    private final GlobalExceptionHandler handler = new GlobalExceptionHandler(alerts, sessions,
-            mock(LearningPathPlanRepository.class), mock(ChatMessageRepository.class));
+    private final GlobalExceptionHandler handler = new GlobalExceptionHandler(alerts, new MaskedAccessAuditImpl(alerts, sessions,
+            mock(LearningPathPlanRepository.class), mock(ChatMessageRepository.class)));
 
     @AfterEach void cleanup() { RequestContextHolder.resetRequestAttributes(); }
 

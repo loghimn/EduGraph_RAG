@@ -8,7 +8,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api import ai_usage as reports
+from app.api import ai_usage as reports_api
+from app.services import ai_usage as reports
 from app.core import ai_usage
 from app.core.llm import LLMClient
 
@@ -233,7 +234,7 @@ async def test_stream_records_final_usage_and_attributes_each_call(monkeypatch):
 
 def test_usage_report_requires_internal_key_and_rejects_backwards_dates():
     app = FastAPI()
-    app.include_router(reports.router)
+    app.include_router(reports_api.router)
     client = TestClient(app)
     assert client.get("/internal/ai-usage", headers={"X-Internal-Key": "wrong"}).status_code == 403
     response = client.get(
@@ -280,7 +281,7 @@ def test_usage_report_keeps_today_and_month_totals_independent_of_the_filter(mon
 
     monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
-    app.include_router(reports.router)
+    app.include_router(reports_api.router)
     response = TestClient(app).get(
         "/internal/ai-usage?start=2026-10-01&end=2026-10-03&grain=week&compare=quarter"
         "&accounts_page=1&sessions_page=2&session_user=12&documents_page=3&document_user=13",
@@ -415,7 +416,7 @@ def test_usage_report_marks_pending_ranges_without_blocking_provisional_totals(m
 
     monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
-    app.include_router(reports.router)
+    app.include_router(reports_api.router)
     client = TestClient(app)
     url = "/internal/ai-usage?start=2026-10-03&end=2026-10-03&compare=month"
     headers = {"X-Internal-Key": ai_usage.settings.INTERNAL_API_KEY}
@@ -454,7 +455,7 @@ def test_usage_report_rechecks_writes_queued_during_neo4j_read(monkeypatch):
 
     monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
-    app.include_router(reports.router)
+    app.include_router(reports_api.router)
     result = TestClient(app).get(
         "/internal/ai-usage", headers={"X-Internal-Key": ai_usage.settings.INTERNAL_API_KEY},
     )
@@ -488,7 +489,7 @@ def test_usage_report_keeps_known_totals_when_queue_drains_during_read(monkeypat
 
     monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
-    app.include_router(reports.router)
+    app.include_router(reports_api.router)
     result = TestClient(app).get("/internal/ai-usage", headers={"X-Internal-Key": ai_usage.settings.INTERNAL_API_KEY})
     assert result.status_code == 200
     assert result.json()["today"]["costUsd"] == 0.002
@@ -532,7 +533,7 @@ def test_report_detects_a_write_that_is_acknowledged_between_empty_checks(monkey
     monkeypatch.setattr(usage_outbox, "sync_state", observe)
     monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
     app = FastAPI()
-    app.include_router(reports.router)
+    app.include_router(reports_api.router)
     client = TestClient(app)
     headers = {"X-Internal-Key": ai_usage.settings.INTERNAL_API_KEY}
     result = client.get("/internal/ai-usage", headers=headers)
@@ -598,7 +599,7 @@ async def test_report_rechecks_memory_when_completion_starts_during_final_sqlite
     monkeypatch.setattr(usage_outbox, "sync_state", probe)
     monkeypatch.setattr(usage_outbox, "enqueue", blocked_enqueue)
     monkeypatch.setattr(reports.neo4j_client, "driver", SimpleNamespace(session=session, execute_query_bookmark_manager=manager))
-    request = asyncio.create_task(reports.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY))
+    request = asyncio.create_task(reports_api.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY))
     completion = None
     try:
         assert await asyncio.to_thread(probe_entered.wait, 1)
@@ -628,7 +629,7 @@ async def test_report_rechecks_memory_when_completion_starts_during_final_sqlite
             assert not call._deferred_write.done()
         if finishes_during_probe:
             # An idle follow-up does not stay provisional due to the watermark.
-            follow_up = await reports.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY)
+            follow_up = await reports_api.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY)
             assert follow_up["sync"] == {"status": "complete", "retryAfterSeconds": None}
     finally:
         release_probe.set()

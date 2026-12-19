@@ -1,5 +1,6 @@
 package fu.coreservice.controller;
 
+import fu.coreservice.service.MaskedAccessAudit;
 import fu.coreservice.dto.PageResponse;
 import fu.coreservice.dto.learningpath.LearningPathDetail;
 import fu.coreservice.dto.learningpath.LearningPathSummary;
@@ -35,7 +36,7 @@ class LearningPathControllerTest {
     void setup() {
         service = mock(LearningPathService.class);
         mvc = MockMvcBuilders.standaloneSetup(new LearningPathController(service))
-                .setControllerAdvice(new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatSessionRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.LearningPathPlanRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatMessageRepository.class))).build();
+                .setControllerAdvice(new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(MaskedAccessAudit.class))).build();
     }
 
     @Test

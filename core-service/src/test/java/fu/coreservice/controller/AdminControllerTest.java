@@ -1,5 +1,6 @@
 package fu.coreservice.controller;
 
+import fu.coreservice.service.MaskedAccessAudit;
 import fu.coreservice.security.OAuth2LoginFailureHandler;
 
 import fu.coreservice.security.OAuth2LoginSuccessHandler;
@@ -7,6 +8,7 @@ import fu.coreservice.security.OAuth2LoginSuccessHandler;
 import fu.coreservice.security.JwtAuthenticationFilter;
 
 import fu.coreservice.security.JwtService;
+import fu.coreservice.security.SwaggerOAuthLogin;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import fu.coreservice.config.*;
@@ -224,7 +226,8 @@ class AdminControllerTest {
 
     @Configuration
     @EnableWebMvc
-    @Import({SecurityConfig.class, AdminController.class, JacksonConfig.class, SwaggerOAuthController.class})
+    @Import({SecurityConfig.class, AdminController.class, JacksonConfig.class,
+            SwaggerOAuthController.class, SwaggerOAuthLogin.class})
     static class TestConfig {
         @Bean ActivityLogService activityLogService() { return mock(ActivityLogService.class); }
         @Bean InstructorApprovalService instructorApprovalService() { return mock(InstructorApprovalService.class); }
@@ -245,8 +248,7 @@ class AdminControllerTest {
                     .userNameAttributeName("email").scope("email").build());
         }
         @Bean GlobalExceptionHandler exceptionHandler(ActivityAlertService alerts) {
-            return new GlobalExceptionHandler(alerts, mock(ChatSessionRepository.class),
-                    mock(LearningPathPlanRepository.class), mock(ChatMessageRepository.class));
+            return new GlobalExceptionHandler(alerts, mock(MaskedAccessAudit.class));
         }
     }
 }

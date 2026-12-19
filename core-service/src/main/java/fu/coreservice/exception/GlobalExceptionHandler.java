@@ -2,8 +2,7 @@ package fu.coreservice.exception;
 
 import fu.coreservice.dto.ApiResponse;
 import fu.coreservice.service.ActivityAlertService;
-import fu.coreservice.repository.ChatSessionRepository;
-import fu.coreservice.repository.LearningPathPlanRepository;
+import fu.coreservice.service.MaskedAccessAudit;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -35,9 +34,7 @@ import java.util.Map;
 @Slf4j
 public class GlobalExceptionHandler {
     private final ActivityAlertService alerts;
-    private final ChatSessionRepository sessions;
-    private final LearningPathPlanRepository plans;
-    private final fu.coreservice.repository.ChatMessageRepository messages;
+    private final MaskedAccessAudit maskedAccessAudit;
 
     @ExceptionHandler(AsyncRequestTimeoutException.class)
     public ResponseEntity<ApiResponse<Void>> handleAsyncTimeout(AsyncRequestTimeoutException ex,
@@ -258,10 +255,7 @@ public class GlobalExceptionHandler {
                     : code == ErrorCode.CHAT_MESSAGE_NOT_FOUND ? "messageId" : "planId";
             Object id = ids.get(key);
             if (id == null) return;
-            long value = Long.parseLong(id.toString());
-            if (code == ErrorCode.CHAT_MESSAGE_NOT_FOUND && messages.existsById(value)) alerts.accessDenied("CHAT_MESSAGE");
-            if (code == ErrorCode.CHAT_SESSION_NOT_FOUND && sessions.existsById(value)) alerts.accessDenied("CHAT_SESSION");
-            if (code == ErrorCode.LEARNING_PATH_NOT_FOUND && plans.existsById(value)) alerts.accessDenied("LEARNING_PATH");
+            maskedAccessAudit.observe(code, Long.parseLong(id.toString()));
         } catch (RuntimeException ignored) {
             // Audit enrichment must never change the original response.
         }

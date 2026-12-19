@@ -1,5 +1,6 @@
 package fu.coreservice.controller;
 
+import fu.coreservice.service.MaskedAccessAudit;
 import fu.coreservice.dto.knowledgegraph.GraphMutationResponse;
 import fu.coreservice.exception.AiCoreException;
 import fu.coreservice.dto.knowledgegraph.ConceptDraftRequest;
@@ -68,7 +69,7 @@ class KnowledgeGraphControllerTest {
         service = mock(AiRagService.class);
         editor = mock(GraphEditorService.class);
         mvc = MockMvcBuilders.standaloneSetup(new KnowledgeGraphController(service, editor))
-                .setControllerAdvice(new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatSessionRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.LearningPathPlanRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatMessageRepository.class))).build();
+                .setControllerAdvice(new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(MaskedAccessAudit.class))).build();
     }
 
     @Test

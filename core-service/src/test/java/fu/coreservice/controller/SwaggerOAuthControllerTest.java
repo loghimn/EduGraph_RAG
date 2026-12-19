@@ -2,6 +2,7 @@ package fu.coreservice.controller;
 
 import fu.coreservice.service.AuthService;
 import fu.coreservice.security.LoginAuthorizationRequestRepository;
+import fu.coreservice.security.SwaggerOAuthLogin;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
@@ -155,7 +156,7 @@ class SwaggerOAuthControllerTest {
 
     @Configuration
     @EnableWebMvc
-    @Import({AuthController.class, SwaggerOAuthController.class})
+    @Import({AuthController.class, SwaggerOAuthController.class, SwaggerOAuthLogin.class})
     static class TestConfig {
         @Bean AuthService authService() { return mock(AuthService.class); }
         @Bean LoginAuthorizationRequestRepository authorizationRequests() { return new LoginAuthorizationRequestRepository(); }

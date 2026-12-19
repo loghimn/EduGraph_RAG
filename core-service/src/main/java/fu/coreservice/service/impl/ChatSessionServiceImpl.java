@@ -15,6 +15,7 @@ import fu.coreservice.dto.ai.AiChatHistoryMessage;
 import fu.coreservice.dto.chat.ChatSource;
 import fu.coreservice.dto.chat.ChatTurn;
 import java.time.LocalDateTime;
+import fu.coreservice.utils.CourseSuggestionCodec;
 import fu.coreservice.utils.SecurityUtils;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -23,6 +24,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -60,9 +62,9 @@ public class ChatSessionServiceImpl implements ChatSessionService {
                         && row.getSession().getLearner().getUserId().equals(turn.userId()))
                 .orElseThrow(() -> new AppException(ErrorCode.CHAT_MESSAGE_NOT_FOUND));
         if (answer.getStatus() != ChatMessageStatus.STREAMING) return;
-        var visible = fu.coreservice.utils.CourseSuggestionCodec.visible(
-                fu.coreservice.utils.CourseSuggestionCodec.encode(suggestions), courseRepository, courseEnrollmentRepository, answer.getSession().getLearner());
-        answer.setCourseSuggestions(fu.coreservice.utils.CourseSuggestionCodec.encode(visible));
+        var visible = visibleCourseSuggestions(
+                CourseSuggestionCodec.encode(suggestions), answer.getSession().getLearner());
+        answer.setCourseSuggestions(CourseSuggestionCodec.encode(visible));
         finishTurn(turn, content, ChatMessageStatus.COMPLETED, null, latencyMs, List.of(), false);
     }
 
@@ -191,7 +193,7 @@ public class ChatSessionServiceImpl implements ChatSessionService {
                 .tokensUsed(message.getTokensUsed()).latencyMs(message.getLatencyMs())
                 .createdAt(message.getCreatedAt())
                 .clarificationCandidates(fu.coreservice.utils.ClarificationCodec.decode(message.getClarificationOptions()))
-                .courseSuggestions(fu.coreservice.utils.CourseSuggestionCodec.visible(message.getCourseSuggestions(), courseRepository, courseEnrollmentRepository, session.getLearner()))
+                .courseSuggestions(visibleCourseSuggestions(message.getCourseSuggestions(), session.getLearner()))
                 .citations(citations.getOrDefault(message.getMessageId(), List.of())).build());
     }
 
@@ -290,7 +292,7 @@ public class ChatSessionServiceImpl implements ChatSessionService {
                 .tokensUsed(message.getTokensUsed()).latencyMs(message.getLatencyMs())
                 .createdAt(message.getCreatedAt())
                 .clarificationCandidates(fu.coreservice.utils.ClarificationCodec.decode(message.getClarificationOptions()))
-                .courseSuggestions(fu.coreservice.utils.CourseSuggestionCodec.visible(message.getCourseSuggestions(), courseRepository, courseEnrollmentRepository, session.getLearner()))
+                .courseSuggestions(visibleCourseSuggestions(message.getCourseSuggestions(), session.getLearner()))
                 .citations(citations.getOrDefault(message.getMessageId(), List.of())).build());
     }
 
@@ -453,4 +455,19 @@ public class ChatSessionServiceImpl implements ChatSessionService {
     }
 
     private record CourseAccess(User user, Course course) {}
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CourseSuggestion> visibleCourseSuggestions(String value, User learner) {
+        List<CourseSuggestion> rows = CourseSuggestionCodec.decode(value);
+        if (rows.isEmpty()) return List.of();
+        var current = courseRepository.findPublicChatCatalogByIds(rows.stream().map(CourseSuggestion::courseId).toList())
+                .stream().collect(Collectors.toMap(CourseRepository.PublicChatCourseRow::getCourseId, row -> row));
+        var joined = new HashSet<>(courseEnrollmentRepository.findCourseIdsByUser(learner));
+        return rows.stream().filter(row -> current.containsKey(row.courseId())).map(row -> {
+            var course = current.get(row.courseId());
+            return new CourseSuggestion(row.courseId(), course.getCourseName(), joined.contains(row.courseId()) || course.getOwnerId().equals(learner.getUserId()), row.subject(),
+                    row.conceptIds(), row.graphRelationship(), row.question());
+        }).toList();
+    }
 }

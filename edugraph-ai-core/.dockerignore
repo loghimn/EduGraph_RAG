@@ -8,5 +8,6 @@
 !prompts/**
 !scripts/
 !scripts/run_pipeline.py
+!scripts/init_usage_schema.py
 **/__pycache__/
 **/*.pyc

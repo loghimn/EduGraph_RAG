@@ -1,6 +1,6 @@
 package fu.coreservice.controller;
 
-import fu.coreservice.client.AiCoreClient;
+import fu.coreservice.service.AdminAiReportService;
 import fu.coreservice.dto.ApiResponse;
 import fu.coreservice.dto.admin.OpenAiReportResponse;
 import lombok.RequiredArgsConstructor;
@@ -14,13 +14,13 @@ import java.time.LocalDate;
 @PreAuthorize("hasRole('ADMIN')")
 @RequiredArgsConstructor
 public class AdminOpenAiReportsController {
-    private final AiCoreClient aiCore;
+    private final AdminAiReportService reports;
 
     @GetMapping
     public ApiResponse<OpenAiReportResponse> report(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate start,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate end,
             @RequestParam(defaultValue = "false") boolean refresh) {
-        return ApiResponse.<OpenAiReportResponse>builder().success(true).data(aiCore.getOpenAiReport(start, end, refresh)).build();
+        return ApiResponse.<OpenAiReportResponse>builder().success(true).data(reports.getOpenAiReport(start, end, refresh)).build();
     }
 }

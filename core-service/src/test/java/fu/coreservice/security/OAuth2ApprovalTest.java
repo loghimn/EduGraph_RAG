@@ -1,5 +1,6 @@
 package fu.coreservice.security;
 
+import fu.coreservice.service.impl.AuthenticationAccountServiceImpl;
 import fu.coreservice.security.OAuth2LoginFailureHandler;
 
 import fu.coreservice.security.OAuth2LoginSuccessHandler;
@@ -41,8 +42,8 @@ class OAuth2ApprovalTest {
     private OAuth2LoginSuccessHandler handler = newHandler();
 
     private OAuth2LoginSuccessHandler newHandler() {
-        return new OAuth2LoginSuccessHandler(users, sessions, jwt,
-                new CustomUserDetailsService(users), mock(PasswordEncoder.class), failure, environment);
+        var accounts = new AuthenticationAccountServiceImpl(users, sessions, mock(PasswordEncoder.class));
+        return new OAuth2LoginSuccessHandler(accounts, jwt, new CustomUserDetailsService(accounts), failure, environment);
     }
 
     @AfterEach void cleanup() { SecurityContextHolder.clearContext(); }
