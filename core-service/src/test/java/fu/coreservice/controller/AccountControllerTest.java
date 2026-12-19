@@ -11,13 +11,14 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+import fu.coreservice.service.MaskedAccessAudit;
 class AccountControllerTest {
     AccountService service;
     MockMvc mvc;
     @BeforeEach void setup() {
         service = mock(AccountService.class);
         mvc = MockMvcBuilders.standaloneSetup(new AccountController(service))
-                .setControllerAdvice(new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatSessionRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.LearningPathPlanRepository.class), org.mockito.Mockito.mock(fu.coreservice.repository.ChatMessageRepository.class))).build();
+                .setControllerAdvice(new GlobalExceptionHandler(org.mockito.Mockito.mock(fu.coreservice.service.ActivityAlertService.class), org.mockito.Mockito.mock(MaskedAccessAudit.class))).build();
     }
     @Test void forgotReturnsGenericSuccessWithoutOtp() throws Exception {
         mvc.perform(post("/api/auth/forgot-password").contentType(MediaType.APPLICATION_JSON)

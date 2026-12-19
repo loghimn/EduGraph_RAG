@@ -1,6 +1,7 @@
 package fu.coreservice.security;
 
-import fu.coreservice.repository.UserRepository;
+import fu.coreservice.entity.User;
+import fu.coreservice.service.AuthenticationAccountService;
 import java.util.Collections;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -13,11 +14,11 @@ import org.springframework.stereotype.Service;
 @RequiredArgsConstructor
 public class CustomUserDetailsService implements UserDetailsService {
 
-    private final UserRepository userRepository;
+    private final AuthenticationAccountService accounts;
 
     @Override
     public UserDetails loadUserByUsername(String email) throws UsernameNotFoundException {
-        fu.coreservice.entity.User user = userRepository.findByEmail(email)
+        User user = accounts.findByEmail(email)
                 .orElseThrow(() -> new UsernameNotFoundException("User not found with email: " + email));
 
         return new SessionUserDetails(

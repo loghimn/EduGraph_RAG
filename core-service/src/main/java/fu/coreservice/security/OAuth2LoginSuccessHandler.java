@@ -2,17 +2,14 @@ package fu.coreservice.security;
 
 import fu.coreservice.config.SwaggerOAuthCondition;
 import fu.coreservice.entity.User;
-import fu.coreservice.entity.UserRole;
 import fu.coreservice.entity.UserSession;
 import fu.coreservice.exception.AppException;
-import fu.coreservice.repository.UserRepository;
-import fu.coreservice.repository.UserSessionRepository;
+import fu.coreservice.service.AuthenticationAccountService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
-import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
@@ -21,7 +18,6 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.core.userdetails.UserDetailsService;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.core.user.OAuth2User;
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest;
 import org.springframework.security.web.authentication.SimpleUrlAuthenticationSuccessHandler;
@@ -33,23 +29,19 @@ import org.springframework.web.util.UriUtils;
 @Component
 public class OAuth2LoginSuccessHandler extends SimpleUrlAuthenticationSuccessHandler {
 
-    private final UserRepository userRepository;
-    private final UserSessionRepository userSessionRepository;
+    private final AuthenticationAccountService accounts;
     private final JwtService jwtService;
     private final UserDetailsService userDetailsService;
-    private final PasswordEncoder passwordEncoder;
     private final OAuth2LoginFailureHandler failureHandler;
     private final boolean swaggerEnabled;
 
-    public OAuth2LoginSuccessHandler(UserRepository userRepository, UserSessionRepository userSessionRepository,
+    public OAuth2LoginSuccessHandler(AuthenticationAccountService accounts,
                                     JwtService jwtService, UserDetailsService userDetailsService,
-                                    PasswordEncoder passwordEncoder, OAuth2LoginFailureHandler failureHandler,
+                                    OAuth2LoginFailureHandler failureHandler,
                                     Environment environment) {
-        this.userRepository = userRepository;
-        this.userSessionRepository = userSessionRepository;
+        this.accounts = accounts;
         this.jwtService = jwtService;
         this.userDetailsService = userDetailsService;
-        this.passwordEncoder = passwordEncoder;
         this.failureHandler = failureHandler;
         this.swaggerEnabled = SwaggerOAuthCondition.isEnabled(environment);
     }
@@ -67,13 +59,11 @@ public class OAuth2LoginSuccessHandler extends SimpleUrlAuthenticationSuccessHan
 
         OAuth2User oauth2User = (OAuth2User) authentication.getPrincipal();
         String email = oauth2User.getAttribute("email");
-        String name = oauth2User.getAttribute("name");
 
         log.info("OAuth2 login successful for email: {}", email);
 
         // Lock before loading account state, serializing issuance with logout-all.
-        User user = userRepository.findLockedByEmail(email)
-                .orElseGet(() -> createOAuth2User(email, name));
+        User user = accounts.findOrCreateOAuthAccount(email);
 
         // OAuth authentication must not bypass account approval or leave a usable session.
         try {
@@ -100,7 +90,7 @@ public class OAuth2LoginSuccessHandler extends SimpleUrlAuthenticationSuccessHan
                 .userAgent(request.getHeader("User-Agent"))
                 .expiresAt(LocalDateTime.now().plusSeconds(jwtService.getRefreshTokenExpiration() / 1000))
                 .build();
-        userSessionRepository.save(session);
+        accounts.saveSession(session);
         // Bind cookie authentication to the account state at OAuth2 sign-in.
         request.getSession().setAttribute(SessionUserDetails.OAUTH2_SESSION_ACCOUNT,
                 new SessionUserDetails(user.getEmail(), user.getPasswordHash(), true,
@@ -159,28 +149,6 @@ public class OAuth2LoginSuccessHandler extends SimpleUrlAuthenticationSuccessHan
         }
 
         getRedirectStrategy().sendRedirect(request, response, targetUrl);
-    }
-
-    private User createOAuth2User(String email, String name) {
-        String baseUsername = email.split("@")[0];
-        String username = baseUsername;
-        int counter = 1;
-        while (userRepository.existsByUsername(username)) {
-            username = baseUsername + counter;
-            counter++;
-        }
-
-        User user = User.builder()
-                .email(email)
-                .username(username)
-                .passwordHash(passwordEncoder.encode(UUID.randomUUID().toString()))
-                .role(UserRole.STUDENT)
-                .isActive(true)
-                .build();
-
-        User savedUser = userRepository.save(user);
-        log.info("New OAuth2 user created: {} with email: {}", savedUser.getUsername(), email);
-        return savedUser;
     }
 
     private String getClientIp(HttpServletRequest request) {

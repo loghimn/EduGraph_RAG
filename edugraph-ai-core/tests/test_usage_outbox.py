@@ -593,7 +593,7 @@ async def test_start_is_durable_without_waiting_for_a_neo4j_send(monkeypatch):
 async def test_slow_sqlite_does_not_delay_stream_dispatch_first_tokens_or_fallback(monkeypatch, use_fallback):
     import httpx2
     import openai
-    from app.api import ai_usage as reports
+    from app.services import ai_usage as reports
     from app.core import llm
 
     monkeypatch.setattr(llm.settings, "GEMINI_API_KEY", "test-fallback-key")
@@ -805,7 +805,8 @@ def test_sync_watermark_survives_acknowledge_and_reload():
 async def test_direct_completion_is_pending_before_sqlite_commit_and_keeps_report_provisional(monkeypatch):
     from contextlib import asynccontextmanager
     from datetime import date
-    from app.api import ai_usage as reports
+    from app.api.ai_usage import ai_usage_report
+    from app.services import ai_usage as reports
 
     monkeypatch.setattr(ai_usage, "_send", AsyncMock(return_value=True))
     call = await ai_usage.UsageCall.start("openai", "gpt-5.4-mini")
@@ -842,7 +843,7 @@ async def test_direct_completion_is_pending_before_sqlite_commit_and_keeps_repor
         # SQLite and its durable watermark have not changed yet.
         assert usage_outbox.sync_state(intervals) == (generation, False)
         assert ai_usage.has_pending_writes({(day, day)})
-        report = await reports.ai_usage_report(ai_usage.settings.INTERNAL_API_KEY, start=day, end=day)
+        report = await ai_usage_report(ai_usage.settings.INTERNAL_API_KEY, start=day, end=day)
         assert report["sync"] == {"status": "syncing", "retryAfterSeconds": 5}
         assert report["selected"]["unknownCalls"] == 1
         assert not completion.done()

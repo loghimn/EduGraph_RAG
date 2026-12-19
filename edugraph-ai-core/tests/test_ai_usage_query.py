@@ -5,7 +5,7 @@ import pytest
 import pytest_asyncio
 from neo4j import AsyncGraphDatabase
 
-from app.api import ai_usage as reports
+from app.services import ai_usage as reports
 from app.config import settings
 from app.db.neo4j_client import _connection_options
 

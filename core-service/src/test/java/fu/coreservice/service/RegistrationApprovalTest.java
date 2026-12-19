@@ -1,6 +1,7 @@
 package fu.coreservice.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import fu.coreservice.service.impl.AuthenticationAccountServiceImpl;
 import fu.coreservice.security.CustomUserDetailsService;
 import fu.coreservice.security.JwtService;
 import fu.coreservice.dto.auth.*;
@@ -29,7 +30,7 @@ class RegistrationApprovalTest {
     private final JwtService jwt = mock(JwtService.class);
     private final PasswordEncoder encoder = mock(PasswordEncoder.class);
     private final AuthenticationManager manager = mock(AuthenticationManager.class);
-    private final CustomUserDetailsService details = new CustomUserDetailsService(users);
+    private final CustomUserDetailsService details = new CustomUserDetailsService(new AuthenticationAccountServiceImpl(users, sessions, encoder));
     private final AuthServiceImpl service = new AuthServiceImpl(users, sessions, encoder, jwt, manager,
             details, mock(ActivityAlertService.class));
 

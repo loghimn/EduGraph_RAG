@@ -1,5 +1,7 @@
 package fu.coreservice.service;
 
+import fu.coreservice.dto.chat.CourseSuggestion;
+import fu.coreservice.entity.User;
 import fu.coreservice.dto.PageResponse;
 import fu.coreservice.dto.chat.ChatMessageResponse;
 import fu.coreservice.dto.chat.ChatSessionCreateRequest;
@@ -28,4 +30,5 @@ public interface ChatSessionService {
     void finishTurn(ChatTurn turn, String content, ChatMessageStatus status, String error,
                     int latencyMs, List<ChatSource> sources, boolean clarification);
     void finishClarification(ChatTurn turn, List<fu.coreservice.dto.chat.ClarificationCandidate> candidates, int latencyMs);
+    List<CourseSuggestion> visibleCourseSuggestions(String value, User learner);
 }

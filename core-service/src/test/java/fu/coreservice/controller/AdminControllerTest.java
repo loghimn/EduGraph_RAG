@@ -1,5 +1,6 @@
 package fu.coreservice.controller;
 
+import fu.coreservice.service.MaskedAccessAudit;
 import fu.coreservice.security.OAuth2LoginFailureHandler;
 
 import fu.coreservice.security.OAuth2LoginSuccessHandler;
@@ -247,8 +248,7 @@ class AdminControllerTest {
                     .userNameAttributeName("email").scope("email").build());
         }
         @Bean GlobalExceptionHandler exceptionHandler(ActivityAlertService alerts) {
-            return new GlobalExceptionHandler(alerts, mock(ChatSessionRepository.class),
-                    mock(LearningPathPlanRepository.class), mock(ChatMessageRepository.class));
+            return new GlobalExceptionHandler(alerts, mock(MaskedAccessAudit.class));
         }
     }
 }
