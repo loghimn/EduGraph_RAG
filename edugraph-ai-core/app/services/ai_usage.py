@@ -285,8 +285,13 @@ async def report(
     after_sync, after_generation = await usage_sync_status(ranges)
     # A queue drained during the query can still contain observations the query missed.
     changed = before_generation is not None and after_generation is not None and before_generation != after_generation
-    sync_status = ("syncing" if changed or "syncing" in (before_sync, after_sync) else
-                   "unavailable" if "unavailable" in (before_sync, after_sync) else "complete")
+    observed_statuses = (before_sync, after_sync)
+    if changed or "syncing" in observed_statuses:
+        sync_status = "syncing"
+    elif "unavailable" in observed_statuses:
+        sync_status = "unavailable"
+    else:
+        sync_status = "complete"
     return {
         "generatedAt": datetime.now(timezone.utc),
         "sync": {"status": sync_status, "retryAfterSeconds": 5 if sync_status != "complete" else None},

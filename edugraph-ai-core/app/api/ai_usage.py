@@ -10,7 +10,10 @@ from app.services.ai_usage import Grain, Period, UsageFeature
 router = APIRouter()
 
 
-@router.get("/internal/ai-usage")
+@router.get(
+    "/internal/ai-usage",
+    responses={422: {"description": "Invalid query parameters or report date range."}},
+)
 async def ai_usage_report(
     x_internal_key: Annotated[str, Header()],
     start: date | None = None,
