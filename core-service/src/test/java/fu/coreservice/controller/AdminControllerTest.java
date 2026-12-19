@@ -7,6 +7,7 @@ import fu.coreservice.security.OAuth2LoginSuccessHandler;
 import fu.coreservice.security.JwtAuthenticationFilter;
 
 import fu.coreservice.security.JwtService;
+import fu.coreservice.security.SwaggerOAuthLogin;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import fu.coreservice.config.*;
@@ -224,7 +225,8 @@ class AdminControllerTest {
 
     @Configuration
     @EnableWebMvc
-    @Import({SecurityConfig.class, AdminController.class, JacksonConfig.class, SwaggerOAuthController.class})
+    @Import({SecurityConfig.class, AdminController.class, JacksonConfig.class,
+            SwaggerOAuthController.class, SwaggerOAuthLogin.class})
     static class TestConfig {
         @Bean ActivityLogService activityLogService() { return mock(ActivityLogService.class); }
         @Bean InstructorApprovalService instructorApprovalService() { return mock(InstructorApprovalService.class); }
